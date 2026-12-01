@@ -141,10 +141,16 @@ public sealed class LogWatcherService : ILogWatcherService, IDisposable
         watcher.Created += (_, e) => EnqueueFileEvent(e.FullPath);
         watcher.Renamed += (_, e) =>
         {
-            // L'ancien fichier (e.OldFullPath) peut avoir des lignes non lues
-            // juste avant la rotation ; le nouveau fichier (e.FullPath) commence à 0.
-            EnqueueFileEvent(e.OldFullPath);
-            EnqueueFileEvent(e.FullPath);
+            // La position de lecture suit le fichier renommé : sans cela, le fichier
+            // archivé serait relu depuis 0 (doublons) et le nouveau fichier portant
+            // l'ancien nom hériterait d'une position périmée (premières lignes perdues).
+            if (_filePositions.TryRemove(e.OldFullPath, out var movedPosition))
+            {
+                _filePositions[e.FullPath] = movedPosition;
+                _positionsDirty = true;
+            }
+            EnqueueFileEvent(e.FullPath);     // lignes restantes de l'archive
+            EnqueueFileEvent(e.OldFullPath);  // nouveau fichier éventuel (position 0)
         };
         watcher.Error += (_, e) => _logger.LogError(e.GetException(),
             "FileSystemWatcher error on {Path}", directoryPath);
@@ -249,58 +255,68 @@ public sealed class LogWatcherService : ILogWatcherService, IDisposable
         }
     }
 
+    private const int ReadChunkBytes = 1024 * 1024;
+
     private async Task ReadNewLinesAsync(string filePath, CancellationToken ct)
     {
+        if (!File.Exists(filePath)) return;  // renommé/supprimé entre l'événement et la lecture
+
         using var stream = await OpenFileWithRetryAsync(filePath, ct);
         if (stream is null) return;
 
         var lastPosition = _filePositions.GetOrAdd(filePath, 0L);
-        if (stream.Length <= lastPosition) return;  // Rien de nouveau
+        if (stream.Length < lastPosition)
+        {
+            // Fichier tronqué ou remplacé par un nouveau fichier plus petit : on repart de 0.
+            _logger.LogInformation("File {File} was truncated/replaced — resetting read position",
+                Path.GetFileName(filePath));
+            lastPosition = 0;
+        }
+        if (stream.Length == lastPosition) return;  // Rien de nouveau
 
         stream.Seek(lastPosition, SeekOrigin.Begin);
 
-        using var reader = new StreamReader(stream, Encoding.UTF8,
-            detectEncodingFromByteOrderMarks: true, leaveOpen: true);
         var linesRead = 0;
+        var buffer = new byte[ReadChunkBytes];
+        var carry = 0;  // octets d'une ligne incomplète conservés en tête de buffer
 
         while (!ct.IsCancellationRequested)
         {
-            var line = await reader.ReadLineAsync(ct);
-            if (line is null) break;
+            var read = await stream.ReadAsync(buffer.AsMemory(carry, buffer.Length - carry), ct);
+            if (read == 0) break;
+            var available = carry + read;
 
-            if (string.IsNullOrWhiteSpace(line)) continue;
+            // Ne consommer que les lignes complètes (terminées par LF) : une ligne
+            // en cours d'écriture par l'ATM sera relue en entier au prochain passage.
+            var lastNewline = Array.LastIndexOf(buffer, (byte)'\n', available - 1);
+            int consumed;
+            if (lastNewline >= 0)
+                consumed = lastNewline + 1;
+            else if (available == buffer.Length)
+                consumed = available;  // ligne géante sans LF : on la découpe pour ne pas bloquer
+            else
+                break;                 // ligne partielle en fin de fichier : on attend la suite
 
-            var format    = _discovery.DetectFormat(filePath);
-            var logDate   = TryExtractTimestamp(line, filePath);
-            var remotePath = _discovery.BuildRemotePath(filePath, logDate);
-            var checksum  = Convert.ToBase64String(
-                System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(line)));
+            var offset = 0;
+            if (lastPosition == 0 && consumed >= 3 &&
+                buffer[0] == 0xEF && buffer[1] == 0xBB && buffer[2] == 0xBF)
+                offset = 3;  // BOM UTF-8
 
-            var isEop = false;
-            if (format == LogFormat.Proprietary)
+            var text = Encoding.UTF8.GetString(buffer, offset, consumed - offset);
+            foreach (var rawLine in text.Split('\n'))
             {
-                var evt = AtmLogAgent.Core.Parsers.AtmJrnParser.DetectPeriodicEvent(line);
-                if (evt?.EventType == AtmLogAgent.Core.Parsers.PeriodicEventType.Eop)
-                    isEop = true;
+                var line = rawLine.TrimEnd('\r');
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                PublishLine(filePath, line);
+                linesRead++;
             }
 
-            var entry = new LogEntry
-            {
-                AtmId          = _config.Atm.AtmId,
-                SourceFilePath = filePath,
-                Content        = line,
-                Format         = format,
-                LogTimestamp   = logDate,
-                RemotePath     = remotePath,
-                Checksum       = checksum,
-                IsEndOfPeriod  = isEop
-            };
-
-            LogEntryReceived?.Invoke(this, entry);
-            linesRead++;
+            lastPosition += consumed;
+            carry = available - consumed;
+            if (carry > 0) Buffer.BlockCopy(buffer, consumed, buffer, 0, carry);
         }
 
-        _filePositions[filePath] = stream.Position;
+        _filePositions[filePath] = lastPosition;
 
         if (linesRead > 0)
         {
@@ -310,6 +326,35 @@ public sealed class LogWatcherService : ILogWatcherService, IDisposable
             _logger.LogDebug("Read {Count} new line(s) from {File}",
                 linesRead, Path.GetFileName(filePath));
         }
+    }
+
+    private void PublishLine(string filePath, string line)
+    {
+        var format     = _discovery.DetectFormat(filePath);
+        var logDate    = TryExtractTimestamp(line, filePath);
+        var remotePath = _discovery.BuildRemotePath(filePath, logDate);
+        var checksum   = Convert.ToBase64String(
+            System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(line)));
+
+        var isEop = false;
+        if (format == LogFormat.Proprietary)
+        {
+            var evt = AtmLogAgent.Core.Parsers.AtmJrnParser.DetectPeriodicEvent(line);
+            if (evt?.EventType == AtmLogAgent.Core.Parsers.PeriodicEventType.Eop)
+                isEop = true;
+        }
+
+        LogEntryReceived?.Invoke(this, new LogEntry
+        {
+            AtmId          = _config.Atm.AtmId,
+            SourceFilePath = filePath,
+            Content        = line,
+            Format         = format,
+            LogTimestamp   = logDate,
+            RemotePath     = remotePath,
+            Checksum       = checksum,
+            IsEndOfPeriod  = isEop
+        });
     }
 
     /// <summary>

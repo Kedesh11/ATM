@@ -390,20 +390,19 @@ public sealed class SftpTransmissionService : ITransmissionService, IDisposable
         SftpClient client, string localPath, string remotePath, CancellationToken ct)
     {
         var fileInfo = new FileInfo(localPath);
-        var uploaded = 0L;
+        var nextLogPct = 25;
 
         using var fs = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
         await Task.Run(() =>
         {
             client.UploadFile(fs, remotePath, true, bytesUploaded =>
             {
-                uploaded = (long)bytesUploaded;
-                if (fileInfo.Length > 0)
+                if (fileInfo.Length <= 0) return;
+                var pct = (int)((double)bytesUploaded / fileInfo.Length * 100);
+                while (pct >= nextLogPct && nextLogPct <= 100)
                 {
-                    var pct = (double)uploaded / fileInfo.Length * 100;
-                    if (pct % 25 < 1)
-                        _logger.LogDebug("Upload {File}: {Pct:F0}%",
-                            Path.GetFileName(localPath), pct);
+                    _logger.LogDebug("Upload {File}: {Pct}%", Path.GetFileName(localPath), nextLogPct);
+                    nextLogPct += 25;
                 }
             });
         }, ct);
