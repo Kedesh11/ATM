@@ -112,6 +112,75 @@ public sealed class SftpTransmissionService : ITransmissionService, IDisposable
     }
 
     // ──────────────────────────────────────────────
+    // Append idempotent par lot (chemin utilisé par le TransmissionWorker)
+    // ──────────────────────────────────────────────
+
+    public async Task<long> GetRemoteSizeAsync(string remotePath, CancellationToken ct = default)
+    {
+        var client = await GetConnectedClientAsync(ct);
+        var broken = false;
+        try
+        {
+            return await Task.Run(() =>
+                client.Exists(remotePath) ? client.GetAttributes(remotePath).Size : 0L, ct);
+        }
+        catch
+        {
+            broken = true;
+            client.Dispose();
+            throw;
+        }
+        finally
+        {
+            if (!broken) ReturnClient(client);
+        }
+    }
+
+    public async Task<long> AppendBatchAsync(
+        string remotePath, IReadOnlyList<string> lines, long committedBytes, CancellationToken ct = default)
+    {
+        var payload = Encoding.UTF8.GetBytes(string.Concat(lines.Select(l => l + Environment.NewLine)));
+        if (payload.Length == 0) return committedBytes;
+
+        // Pas de politique de retry interne : un échec remonte au worker, qui réessaie le même lot
+        // depuis l'état réel du serveur. Un backoff de plusieurs heures ici bloquerait toute la file.
+        var client = await GetConnectedClientAsync(ct);
+        var broken = false;
+        try
+        {
+            using var remoteLock = await LockRemoteAsync(remotePath, ct);
+            return await Task.Run(() =>
+            {
+                EnsureRemoteDirectory(client, Path.GetDirectoryName(remotePath)!.Replace('\\', '/'));
+                using var stream = client.Open(remotePath, FileMode.OpenOrCreate, FileAccess.ReadWrite);
+                var (outcome, newCommitted) = IdempotentAppend.Apply(stream, committedBytes, payload);
+
+                if (outcome == AppendOutcome.RemoteShorter)
+                    _logger.LogCritical(
+                        "Remote file {Path} is SHORTER than acknowledged offset {Offset} — server lost data. " +
+                        "Appending at the real end; the next full sync restores the complete file.",
+                        remotePath, committedBytes);
+                else if (outcome != AppendOutcome.Written)
+                    _logger.LogWarning("Append to {Path} reconciled after interrupted write: {Outcome}",
+                        remotePath, outcome);
+
+                return newCommitted;
+            }, ct);
+        }
+        catch
+        {
+            broken = true;
+            client.Dispose();   // connexion douteuse : ne pas la remettre dans le pool
+            ClearPool();
+            throw;
+        }
+        finally
+        {
+            if (!broken) ReturnClient(client);
+        }
+    }
+
+    // ──────────────────────────────────────────────
     // Transmission de fichier complet (sync 24h)
     // ──────────────────────────────────────────────
 
@@ -136,8 +205,10 @@ public sealed class SftpTransmissionService : ITransmissionService, IDisposable
                 var compressed = false;
 
                 // Pas d'append concurrent pendant le remplacement du fichier (voir _remoteLocks)
-                using var remoteLock = await LockRemoteAsync(
-                    _config.Transmission.CompressBeforeTransmit ? remotePath + ".gz" : remotePath, ct);
+                // Toujours un chemin distinct du flux ligne par ligne (.gz ou .full) : le remplacer
+                // invaliderait l'offset acquitté et provoquerait des doublons ou des pertes.
+                var syncSuffix = _config.Transmission.CompressBeforeTransmit ? ".gz" : ".full";
+                using var remoteLock = await LockRemoteAsync(remotePath + syncSuffix, ct);
 
                 EnsureRemoteDirectory(client, Path.GetDirectoryName(remotePath)!.Replace('\\', '/'));
 
@@ -161,6 +232,7 @@ public sealed class SftpTransmissionService : ITransmissionService, IDisposable
                 }
                 else
                 {
+                    remotePath += ".full";
                     await UploadFileWithProgressAsync(client, payloadPath, remotePath, ct);
                 }
 

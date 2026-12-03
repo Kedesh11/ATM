@@ -142,7 +142,20 @@ public enum AuditEventType
     ConfigurationChanged,
     NetworkOffline,
     NetworkRestored,
-    BufferThresholdExceeded
+    BufferThresholdExceeded,
+    /// <summary>Des lignes non lues ont disparu avec leur fichier source pendant une pause du tampon.</summary>
+    LogDataLost
+}
+
+/// <summary>État de capacité du tampon local.</summary>
+public enum BufferCapacityState
+{
+    /// <summary>Fonctionnement normal.</summary>
+    Normal,
+    /// <summary>Seuil d'alerte atteint : purge des lignes déjà envoyées, alerte.</summary>
+    Warning,
+    /// <summary>Plein : la collecte est suspendue (positions figées, rien n'est perdu).</summary>
+    Paused
 }
 
 public enum Severity

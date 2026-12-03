@@ -1,5 +1,6 @@
 using AtmLogAgent.Core.Interfaces;
 using AtmLogAgent.Core.Models;
+using Microsoft.Extensions.Options;
 
 namespace AtmLogAgent.Service.Workers;
 
@@ -15,6 +16,7 @@ public sealed class LogCollectorWorker : BackgroundService
     private readonly ILogWatcherService _watcher;
     private readonly IBufferService _buffer;
     private readonly IHealthMonitorService _health;
+    private readonly AgentConfiguration _config;
     private readonly ILogger<LogCollectorWorker> _logger;
 
     public LogCollectorWorker(
@@ -22,12 +24,14 @@ public sealed class LogCollectorWorker : BackgroundService
         ILogWatcherService watcher,
         IBufferService buffer,
         IHealthMonitorService health,
+        IOptions<AgentConfiguration> config,
         ILogger<LogCollectorWorker> logger)
     {
         _discovery = discovery;
         _watcher = watcher;
         _buffer = buffer;
         _health = health;
+        _config = config.Value;
         _logger = logger;
     }
 
@@ -35,8 +39,10 @@ public sealed class LogCollectorWorker : BackgroundService
     {
         _logger.LogInformation("LogCollectorWorker started");
 
-        // S'abonner aux nouvelles lignes de log
-        _watcher.LogEntryReceived += OnLogEntryReceived;
+        // Le watcher écrit lui-même les lignes dans le tampon, avec la position de lecture, dans
+        // une seule transaction. Ne PAS s'abonner ici pour réinsérer : ce serait des doublons.
+        _buffer.CapacityStateChanged += OnCapacityStateChanged;
+        _watcher.SourceDataLost += OnSourceDataLost;
 
         try
         {
@@ -64,7 +70,8 @@ public sealed class LogCollectorWorker : BackgroundService
         }
         finally
         {
-            _watcher.LogEntryReceived -= OnLogEntryReceived;
+            _buffer.CapacityStateChanged -= OnCapacityStateChanged;
+            _watcher.SourceDataLost -= OnSourceDataLost;
             await _watcher.StopAllAsync();
         }
     }
@@ -88,19 +95,42 @@ public sealed class LogCollectorWorker : BackgroundService
         _logger.LogInformation("Watching {Count} log director(y/ies)", paths.Count);
     }
 
-    private void OnLogEntryReceived(object? sender, LogEntry entry)
+    private void OnCapacityStateChanged(object? sender, BufferCapacityState state)
     {
-        // Enfilement asynchrone sans bloquer le thread de surveillance
+        var (severity, text) = state switch
+        {
+            BufferCapacityState.Paused  => (Severity.Critical,
+                "Local buffer full (size cap or low disk space): collection SUSPENDED. " +
+                "No line is lost while the ATM keeps its source files — restore connectivity or free space."),
+            BufferCapacityState.Warning => (Severity.Warning,
+                "Local buffer above warning threshold (or disk space getting low)."),
+            _                           => (Severity.Info, "Local buffer back to normal — collection resumed."),
+        };
+        RecordAudit(AuditEventType.BufferThresholdExceeded, text, state.ToString(), severity);
+    }
+
+    private void OnSourceDataLost(object? sender, string message) =>
+        RecordAudit(AuditEventType.LogDataLost, "Unread log data lost with its source file", message, Severity.Critical);
+
+    private void RecordAudit(AuditEventType type, string description, string details, Severity severity)
+    {
+        // Handlers synchrones : on délègue sans bloquer le thread appelant (collecte ou évaluation)
         _ = Task.Run(async () =>
         {
             try
             {
-                await _buffer.EnqueueAsync(entry);
-                _logger.LogTrace("Buffered entry from {File}", Path.GetFileName(entry.SourceFilePath));
+                await _health.RecordAuditEventAsync(new AuditEvent
+                {
+                    AtmId = _config.Atm.AtmId,
+                    EventType = type,
+                    Description = description,
+                    Details = details,
+                    Severity = severity
+                }, CancellationToken.None);
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Failed to buffer log entry from {File}", entry.SourceFilePath);
+                _logger.LogError(ex, "Failed to record audit event {Type}", type);
             }
         });
     }

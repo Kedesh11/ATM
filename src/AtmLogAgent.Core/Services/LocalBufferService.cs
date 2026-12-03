@@ -21,6 +21,30 @@ public sealed class LocalBufferService : IBufferService, IAsyncDisposable
     private readonly SemaphoreSlim _dbLock = new(1, 1);
     private bool _initialized;
 
+    // ── Capacité ──────────────────────────────────────────────────────────────
+    private readonly SemaphoreSlim _evalLock = new(1, 1);
+    private long _nextEvaluationTick;
+    private volatile int _capacityState;   // BufferCapacityState
+
+    public BufferCapacityState CapacityState => (BufferCapacityState)_capacityState;
+    public event EventHandler<BufferCapacityState>? CapacityStateChanged;
+
+    /// <summary>Délai minimal entre deux mesures de capacité (évite de solliciter la base à chaque ligne).</summary>
+    public TimeSpan CapacityCheckInterval { get; set; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>Espace disque libre du volume du tampon. Remplaçable (tests).</summary>
+    public Func<long> FreeDiskBytesProvider { get; set; }
+
+    private long FreeDiskBytes()
+    {
+        try
+        {
+            var root = Path.GetPathRoot(Path.GetFullPath(_dbPath));
+            return string.IsNullOrEmpty(root) ? long.MaxValue : new DriveInfo(root).AvailableFreeSpace;
+        }
+        catch { return long.MaxValue; }   // volume non mesurable : on ne bloque pas sur une mesure impossible
+    }
+
     public LocalBufferService(
         IOptions<AgentConfiguration> config,
         IEncryptionService encryption,
@@ -33,6 +57,7 @@ public sealed class LocalBufferService : IBufferService, IAsyncDisposable
             ?? Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
             
         _dbPath = Path.Combine(baseDir, "AtmLogAgent", "buffer.db");
+        FreeDiskBytesProvider = FreeDiskBytes;
     }
 
     /// <summary>
@@ -116,6 +141,175 @@ public sealed class LocalBufferService : IBufferService, IAsyncDisposable
         }, ct);
     }
 
+    // ──────────────────────────────────────────────
+    // Garanties exactement-une-fois
+    // ──────────────────────────────────────────────
+
+    public async Task EnqueueBatchAsync(
+        IReadOnlyList<LogEntry> entries, string sourceFilePath, long newPosition, CancellationToken ct = default)
+    {
+        await EnsureInitializedAsync(ct);
+
+        // Chiffrement hors transaction : la transaction reste courte
+        var encrypted = entries.Select(e => _encryption.EncryptString(e.Content)).ToList();
+
+        await ExecuteTxAsync(async (conn, tx, ct) =>
+        {
+            for (var i = 0; i < entries.Count; i++)
+            {
+                var entry = entries[i];
+                await using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = """
+                    INSERT INTO log_entries
+                        (id, atm_id, source_file_path, content_encrypted, format,
+                         captured_utc, log_timestamp_utc, remote_path, checksum, status, retry_count)
+                    VALUES
+                        (@id, @atm, @src, @content, @fmt,
+                         @cap, @ts, @rmt, @chk, @status, 0)
+                    """;
+                cmd.Parameters.AddWithValue("@id", entry.Id.ToString());
+                cmd.Parameters.AddWithValue("@atm", entry.AtmId);
+                cmd.Parameters.AddWithValue("@src", entry.SourceFilePath);
+                cmd.Parameters.AddWithValue("@content", encrypted[i]);
+                cmd.Parameters.AddWithValue("@fmt", (int)entry.Format);
+                cmd.Parameters.AddWithValue("@cap", entry.CapturedUtc.ToString("O"));
+                cmd.Parameters.AddWithValue("@ts", (object?)entry.LogTimestamp?.ToString("O") ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("@rmt", (object?)entry.RemotePath ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("@chk", (object?)entry.Checksum ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("@status", (int)TransmissionStatus.Pending);
+                await cmd.ExecuteNonQueryAsync(ct);
+            }
+
+            await using var pos = conn.CreateCommand();
+            pos.Transaction = tx;
+            pos.CommandText = """
+                INSERT INTO file_positions (path, position) VALUES (@p, @pos)
+                ON CONFLICT(path) DO UPDATE SET position = excluded.position
+                """;
+            pos.Parameters.AddWithValue("@p", sourceFilePath);
+            pos.Parameters.AddWithValue("@pos", newPosition);
+            await pos.ExecuteNonQueryAsync(ct);
+        }, ct);
+    }
+
+    public async Task<IReadOnlyDictionary<string, long>> LoadFilePositionsAsync(CancellationToken ct = default)
+    {
+        await EnsureInitializedAsync(ct);
+        var result = new Dictionary<string, long>();
+        await ExecuteAsync(async (conn, ct) =>
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT path, position FROM file_positions";
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+                result[reader.GetString(0)] = reader.GetInt64(1);
+        }, ct);
+        return result;
+    }
+
+    public void ReplaceFilePositions(IReadOnlyDictionary<string, long?> changes)
+    {
+        if (changes.Count == 0) return;
+        EnsureInitializedAsync().GetAwaiter().GetResult();
+
+        // Appelé depuis un handler de renommage (rare, très court) : écriture synchrone assumée.
+        _dbLock.Wait();
+        try
+        {
+            using var conn = CreateConnection();
+            conn.Open();
+            using (var pragma = conn.CreateCommand())
+            {
+                pragma.CommandText = "PRAGMA synchronous=FULL;";
+                pragma.ExecuteNonQuery();
+            }
+            using var tx = conn.BeginTransaction();
+            foreach (var (path, position) in changes)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                if (position is null)
+                {
+                    cmd.CommandText = "DELETE FROM file_positions WHERE path = @p";
+                }
+                else
+                {
+                    cmd.CommandText = """
+                        INSERT INTO file_positions (path, position) VALUES (@p, @pos)
+                        ON CONFLICT(path) DO UPDATE SET position = excluded.position
+                        """;
+                    cmd.Parameters.AddWithValue("@pos", position.Value);
+                }
+                cmd.Parameters.AddWithValue("@p", path);
+                cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
+        }
+        finally
+        {
+            _dbLock.Release();
+        }
+    }
+
+    public async Task<long?> GetRemoteCommittedBytesAsync(string remotePath, CancellationToken ct = default)
+    {
+        await EnsureInitializedAsync(ct);
+        long? result = null;
+        await ExecuteAsync(async (conn, ct) =>
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT committed_bytes FROM remote_streams WHERE remote_path = @p";
+            cmd.Parameters.AddWithValue("@p", remotePath);
+            var value = await cmd.ExecuteScalarAsync(ct);
+            if (value is not null && value != DBNull.Value) result = Convert.ToInt64(value);
+        }, ct);
+        return result;
+    }
+
+    public async Task InitRemoteStreamAsync(string remotePath, long committedBytes, CancellationToken ct = default)
+    {
+        await EnsureInitializedAsync(ct);
+        await ExecuteAsync(async (conn, ct) =>
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT OR IGNORE INTO remote_streams (remote_path, committed_bytes) VALUES (@p, @b)
+                """;
+            cmd.Parameters.AddWithValue("@p", remotePath);
+            cmd.Parameters.AddWithValue("@b", committedBytes);
+            await cmd.ExecuteNonQueryAsync(ct);
+        }, ct);
+    }
+
+    public async Task CompleteBatchAsync(
+        string remotePath, IReadOnlyList<Guid> entryIds, long newCommittedBytes, CancellationToken ct = default)
+    {
+        await EnsureInitializedAsync(ct);
+        await ExecuteTxAsync(async (conn, tx, ct) =>
+        {
+            foreach (var id in entryIds)
+            {
+                await using var upd = conn.CreateCommand();
+                upd.Transaction = tx;
+                upd.CommandText = "UPDATE log_entries SET status = @done WHERE id = @id";
+                upd.Parameters.AddWithValue("@done", (int)TransmissionStatus.Completed);
+                upd.Parameters.AddWithValue("@id", id.ToString());
+                await upd.ExecuteNonQueryAsync(ct);
+            }
+
+            await using var off = conn.CreateCommand();
+            off.Transaction = tx;
+            off.CommandText = """
+                INSERT INTO remote_streams (remote_path, committed_bytes) VALUES (@p, @b)
+                ON CONFLICT(remote_path) DO UPDATE SET committed_bytes = excluded.committed_bytes
+                """;
+            off.Parameters.AddWithValue("@p", remotePath);
+            off.Parameters.AddWithValue("@b", newCommittedBytes);
+            await off.ExecuteNonQueryAsync(ct);
+        }, ct);
+    }
+
     public async Task EnqueueFileAsync(FileSyncRecord record, CancellationToken ct = default)
     {
         await EnsureInitializedAsync(ct);
@@ -159,13 +353,11 @@ public sealed class LocalBufferService : IBufferService, IAsyncDisposable
                        captured_utc, log_timestamp_utc, remote_path, checksum, retry_count, status
                 FROM log_entries
                 WHERE status IN (@pending, @failed)
-                  AND retry_count < @maxRetry
-                ORDER BY captured_utc ASC, rowid ASC
+                ORDER BY rowid ASC
                 LIMIT @limit
                 """;
             cmd.Parameters.AddWithValue("@pending", (int)TransmissionStatus.Pending);
             cmd.Parameters.AddWithValue("@failed", (int)TransmissionStatus.Failed);
-            cmd.Parameters.AddWithValue("@maxRetry", _config.Transmission.MaxRetryAttempts);
             cmd.Parameters.AddWithValue("@limit", maxCount);
 
             await using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -294,11 +486,140 @@ public sealed class LocalBufferService : IBufferService, IAsyncDisposable
         }, ct);
     }
 
+    /// <summary>
+    /// Octets RÉELLEMENT utilisés (pages occupées). La taille du fichier ne diminue
+    /// jamais sans VACUUM : elle surestimerait l'occupation après une purge.
+    /// </summary>
     public async Task<long> GetBufferSizeBytesAsync(CancellationToken ct = default)
     {
         await EnsureInitializedAsync(ct);
-        var fi = new FileInfo(_dbPath);
-        return fi.Exists ? fi.Length : 0L;
+        var (used, _, _) = await MeasureAsync(ct);
+        return used;
+    }
+
+    private async Task<(long Used, long FileBytes, double FreeRatio)> MeasureAsync(CancellationToken ct)
+    {
+        long pages = 0, free = 0, pageSize = 0;
+        await ExecuteAsync(async (conn, ct) =>
+        {
+            pages    = await ScalarAsync(conn, "PRAGMA page_count;", ct);
+            free     = await ScalarAsync(conn, "PRAGMA freelist_count;", ct);
+            pageSize = await ScalarAsync(conn, "PRAGMA page_size;", ct);
+        }, ct);
+
+        // page_count est la taille LOGIQUE (pages encore dans le WAL comprises) : ne pas ajouter le WAL.
+        var used = Math.Max(0, pages - free) * pageSize;
+        return (used, pages * pageSize, pages == 0 ? 0 : (double)free / pages);
+    }
+
+    private static async Task<long> ScalarAsync(SqliteConnection conn, string sql, CancellationToken ct)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        return Convert.ToInt64(await cmd.ExecuteScalarAsync(ct));
+    }
+
+    // ──────────────────────────────────────────────
+    // Capacité : alerte, purge, pause, reprise
+    // ──────────────────────────────────────────────
+
+    public async Task<bool> HasCapacityAsync(CancellationToken ct = default)
+    {
+        await EnsureInitializedAsync(ct);
+        await EvaluateCapacityAsync(ct);
+        return CapacityState != BufferCapacityState.Paused;
+    }
+
+    private async Task EvaluateCapacityAsync(CancellationToken ct)
+    {
+        if (Environment.TickCount64 < Interlocked.Read(ref _nextEvaluationTick)) return;
+        if (!await _evalLock.WaitAsync(0, ct)) return;   // une évaluation est déjà en cours
+
+        BufferCapacityState? changedTo = null;
+        try
+        {
+            var r = _config.Retention;
+            var cap = Math.Max(1, r.MaxLocalBufferSizeMb) * 1024L * 1024L;
+            var minFree = Math.Max(0, r.MinFreeDiskMb) * 1024L * 1024L;
+            var warnAt = cap * r.BufferWarnPercent / 100;
+            var resumeBelow = cap * r.BufferResumePercent / 100;
+
+            var (used, fileBytes, freeRatio) = await MeasureAsync(ct);
+            var freeDisk = FreeDiskBytesProvider();
+
+            // Sous pression : les lignes déjà acquittées par le serveur ne servent plus à rien ici.
+            if (used >= warnAt || freeDisk < minFree + minFree / 2)
+            {
+                var purged = await PurgeCompletedAsync(ct);
+                // VACUUM rend l'espace au disque ; il exige temporairement ~la taille de la base
+                if (purged > 0 && freeRatio > 0.25 && freeDisk > fileBytes)
+                    await ExecuteAsync(async (conn, c) =>
+                    {
+                        await using var cmd = conn.CreateCommand();
+                        cmd.CommandText = "VACUUM";
+                        await cmd.ExecuteNonQueryAsync(c);
+                    }, ct);
+
+                (used, fileBytes, freeRatio) = await MeasureAsync(ct);
+                freeDisk = FreeDiskBytesProvider();
+            }
+
+            var old = CapacityState;
+            var pressured = used >= warnAt || freeDisk < minFree + minFree / 2;
+            BufferCapacityState next;
+            if (old == BufferCapacityState.Paused)
+            {
+                // Hystérésis : on ne reprend que nettement sous le plafond, avec de la marge disque
+                var recovered = used < resumeBelow && freeDisk >= minFree + minFree / 4;
+                next = !recovered ? BufferCapacityState.Paused
+                     : pressured ? BufferCapacityState.Warning : BufferCapacityState.Normal;
+            }
+            else if (used >= cap || freeDisk < minFree)
+                next = BufferCapacityState.Paused;
+            else
+                next = pressured ? BufferCapacityState.Warning : BufferCapacityState.Normal;
+
+            if (next != old)
+            {
+                _capacityState = (int)next;
+                changedTo = next;
+                _logger.Log(next == BufferCapacityState.Paused ? LogLevel.Critical : LogLevel.Warning,
+                    "Buffer capacity {Old} -> {New}: used={UsedMb:N0} MB / cap={CapMb:N0} MB, free disk={FreeMb:N0} MB (min {MinMb:N0} MB). {Effect}",
+                    old, next, used / 1048576, cap / 1048576, freeDisk / 1048576, minFree / 1048576,
+                    next == BufferCapacityState.Paused
+                        ? "Collection SUSPENDED - nothing is lost while the ATM keeps its source files."
+                        : next == BufferCapacityState.Normal ? "Back to normal." : "Collection active.");
+            }
+
+            Interlocked.Exchange(ref _nextEvaluationTick,
+                Environment.TickCount64 + (long)CapacityCheckInterval.TotalMilliseconds);
+        }
+        finally
+        {
+            _evalLock.Release();
+        }
+
+        if (changedTo is { } state)
+            CapacityStateChanged?.Invoke(this, state);
+    }
+
+    /// <summary>Supprime les lignes et fichiers déjà acquittés par le serveur (sans attendre la rétention).</summary>
+    private async Task<int> PurgeCompletedAsync(CancellationToken ct)
+    {
+        var deleted = 0;
+        await ExecuteAsync(async (conn, ct) =>
+        {
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                DELETE FROM log_entries WHERE status = @done;
+                DELETE FROM file_sync_records WHERE status = @done;
+                """;
+            cmd.Parameters.AddWithValue("@done", (int)TransmissionStatus.Completed);
+            deleted = await cmd.ExecuteNonQueryAsync(ct);
+        }, ct);
+        if (deleted > 0)
+            _logger.LogInformation("Buffer under pressure: purged {Count} already-transmitted record(s)", deleted);
+        return deleted;
     }
 
     public async Task<long> GetPendingCountAsync(CancellationToken ct = default)
@@ -312,11 +633,9 @@ public sealed class LocalBufferService : IBufferService, IAsyncDisposable
                 SELECT COUNT(*)
                 FROM log_entries
                 WHERE status IN (@pending, @failed)
-                  AND retry_count < @maxRetry
                 """;
             cmd.Parameters.AddWithValue("@pending", (int)TransmissionStatus.Pending);
             cmd.Parameters.AddWithValue("@failed", (int)TransmissionStatus.Failed);
-            cmd.Parameters.AddWithValue("@maxRetry", _config.Transmission.MaxRetryAttempts);
             count = (long)(await cmd.ExecuteScalarAsync(ct))!;
         }, ct);
         return count;
@@ -366,10 +685,7 @@ public sealed class LocalBufferService : IBufferService, IAsyncDisposable
                 ? """
                   UPDATE log_entries
                   SET retry_count = retry_count + 1,
-                      status = CASE
-                          WHEN retry_count + 1 >= @maxRetry THEN @abandoned
-                          ELSE @pending
-                      END,
+                      status = @pending,
                       error_message = @err
                   WHERE id = @id
                   """
@@ -379,8 +695,6 @@ public sealed class LocalBufferService : IBufferService, IAsyncDisposable
             if (status == TransmissionStatus.Failed)
             {
                 cmd.Parameters.AddWithValue("@err", (object?)error ?? DBNull.Value);
-                cmd.Parameters.AddWithValue("@maxRetry", _config.Transmission.MaxRetryAttempts);
-                cmd.Parameters.AddWithValue("@abandoned", (int)TransmissionStatus.Abandoned);
                 cmd.Parameters.AddWithValue("@pending", (int)TransmissionStatus.Pending);
             }
             await cmd.ExecuteNonQueryAsync(ct);
@@ -392,13 +706,51 @@ public sealed class LocalBufferService : IBufferService, IAsyncDisposable
         await _dbLock.WaitAsync(ct);
         try
         {
-            await using var conn = CreateConnection();
-            await conn.OpenAsync(ct);
+            await using var conn = await OpenDurableAsync(ct);
             await action(conn, ct);
         }
         finally
         {
             _dbLock.Release();
+        }
+    }
+
+    private async Task ExecuteTxAsync(
+        Func<SqliteConnection, SqliteTransaction, CancellationToken, Task> action, CancellationToken ct)
+    {
+        await _dbLock.WaitAsync(ct);
+        try
+        {
+            await using var conn = await OpenDurableAsync(ct);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct);
+            await action(conn, tx, ct);
+            await tx.CommitAsync(ct);   // sans commit (exception), la transaction est annulée
+        }
+        finally
+        {
+            _dbLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// synchronous=FULL est une option PAR CONNEXION. Avec NORMAL en mode WAL, une coupure de
+    /// courant peut perdre des transactions déjà « validées » : inacceptable ici (ex. ATM débranché).
+    /// </summary>
+    private async Task<SqliteConnection> OpenDurableAsync(CancellationToken ct)
+    {
+        var conn = CreateConnection();
+        try
+        {
+            await conn.OpenAsync(ct);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "PRAGMA synchronous=FULL;";
+            await cmd.ExecuteNonQueryAsync(ct);
+            return conn;
+        }
+        catch
+        {
+            await conn.DisposeAsync();
+            throw;
         }
     }
 
@@ -419,7 +771,7 @@ public sealed class LocalBufferService : IBufferService, IAsyncDisposable
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             PRAGMA journal_mode=WAL;
-            PRAGMA synchronous=NORMAL;
+            PRAGMA synchronous=FULL;
             PRAGMA foreign_keys=ON;
 
             CREATE TABLE IF NOT EXISTS log_entries (
@@ -452,6 +804,18 @@ public sealed class LocalBufferService : IBufferService, IAsyncDisposable
                 compressed          INTEGER NOT NULL DEFAULT 0,
                 retry_count         INTEGER NOT NULL DEFAULT 0,
                 created_at          TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            -- Position de lecture de chaque fichier source, écrite dans la MÊME transaction que les lignes
+            CREATE TABLE IF NOT EXISTS file_positions (
+                path     TEXT PRIMARY KEY,
+                position INTEGER NOT NULL
+            );
+
+            -- Taille distante acquittée de chaque fichier alimenté ligne par ligne
+            CREATE TABLE IF NOT EXISTS remote_streams (
+                remote_path     TEXT PRIMARY KEY,
+                committed_bytes INTEGER NOT NULL
             );
 
             CREATE INDEX IF NOT EXISTS idx_entries_status ON log_entries(status, captured_utc);

@@ -424,7 +424,7 @@ public sealed class LocalBufferServiceTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task MarkEntryFailed_AfterMaxAttempts_ShouldAbandonEntry()
+    public async Task MarkEntryFailed_AfterMaxAttempts_ShouldNeverAbandonEntry()
     {
         var entry = new LogEntry
         {
@@ -441,7 +441,9 @@ public sealed class LocalBufferServiceTests : IAsyncDisposable
 
         var retryable = await _sut.DequeuePendingEntriesAsync(10);
 
-        retryable.Should().BeEmpty("une entrée qui dépasse MaxRetryAttempts doit sortir de la file retryable");
+        // Zéro perte : un échec de transmission ne doit JAMAIS faire disparaître une ligne.
+        retryable.Should().ContainSingle("une ligne non transmise reste en file tant qu'elle n'est pas acquittée");
+        retryable[0].RetryCount.Should().Be(3);
     }
 
     [Fact]

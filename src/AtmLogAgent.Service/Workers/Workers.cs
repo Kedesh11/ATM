@@ -81,49 +81,56 @@ public sealed class TransmissionWorker : BackgroundService
             }
         }
 
-        // Traiter par lots de 50 entrées
-        var entries = await _buffer.DequeuePendingEntriesAsync(50, ct);
+        // Lots de 500 entrées, dans l'ordre d'insertion
+        var entries = await _buffer.DequeuePendingEntriesAsync(500, ct);
         if (entries.Count == 0) return;
 
         var successCount = 0;
         var failCount = 0;
 
-        // Transmission parallèle limitée (max 3 connexions simultanées)
+        // Parallélisme entre fichiers distants, jamais au sein d'un même fichier : un seul
+        // append par fichier à la fois, lignes dans l'ordre de capture.
         var semaphore = new SemaphoreSlim(_config.Transmission.MaxConcurrentTransfers);
-        // Parallélisme entre fichiers distants, jamais au sein d'un même fichier : les lignes
-        // d'un fichier partent dans l'ordre de capture, une par une (sinon elles s'écrasent
-        // ou arrivent dans le désordre). En cas d'échec, la suite du fichier attend le prochain cycle.
-        var groups = entries.GroupBy(e => e.RemotePath ?? string.Empty);
+        var groups = entries
+            .Where(e => !string.IsNullOrEmpty(e.RemotePath))
+            .GroupBy(e => e.RemotePath!);
+
         var tasks = groups.Select(async group =>
         {
             await semaphore.WaitAsync(ct);
             try
             {
-                foreach (var entry in group)
+                var remotePath = group.Key;
+                var batch = group.ToList();
+                try
                 {
-                    try
+                    // Offset distant acquitté. Inconnu (première fois, ou installation antérieure
+                    // à ce mécanisme) : on adopte la taille réelle du serveur AVANT d'écrire, pour
+                    // pouvoir réconcilier si l'agent s'arrête pendant cette première écriture.
+                    var committed = await _buffer.GetRemoteCommittedBytesAsync(remotePath, ct);
+                    if (committed is null)
                     {
-                        var success = await _transmission.TransmitEntryAsync(entry, ct);
-                        if (success)
-                        {
-                            await _buffer.MarkEntryCompletedAsync(entry.Id, ct);
-                            Interlocked.Increment(ref successCount);
-                        }
-                        else
-                        {
-                            await _buffer.MarkEntryFailedAsync(entry.Id, "Transmission returned false", ct);
-                            Interlocked.Increment(ref failCount);
-                            break;
-                        }
+                        committed = await _transmission.GetRemoteSizeAsync(remotePath, ct);
+                        await _buffer.InitRemoteStreamAsync(remotePath, committed.Value, ct);
                     }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "Failed to transmit entry {Id}", entry.Id);
-                        await _buffer.MarkEntryFailedAsync(entry.Id, ex.Message, ct);
-                        Interlocked.Increment(ref failCount);
-                        _isOnline = false; // Forcer re-test connectivité
-                        break;
-                    }
+
+                    // 1) append idempotent  2) acquittement atomique (statuts + offset)
+                    // Un crash entre 1 et 2 est réconcilié à la tentative suivante : pas de doublon.
+                    var newCommitted = await _transmission.AppendBatchAsync(
+                        remotePath, batch.Select(e => e.Content).ToList(), committed.Value, ct);
+
+                    await _buffer.CompleteBatchAsync(
+                        remotePath, batch.Select(e => e.Id).ToList(), newCommitted, ct);
+
+                    Interlocked.Add(ref successCount, batch.Count);
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex)
+                {
+                    // Les lignes restent en attente (jamais abandonnées) et repartent du même état.
+                    _logger.LogWarning(ex, "Failed to transmit {Count} entries to {Path}", batch.Count, remotePath);
+                    Interlocked.Add(ref failCount, batch.Count);
+                    _isOnline = false;   // forcer un test de connectivité avant de réessayer
                 }
             }
             finally
@@ -137,7 +144,7 @@ public sealed class TransmissionWorker : BackgroundService
         if (successCount > 0)
             _logger.LogInformation("Transmitted {Success}/{Total} entries", successCount, entries.Count);
         if (failCount > 0)
-            _logger.LogWarning("{Fail} entries failed — will retry", failCount);
+            _logger.LogWarning("{Fail} entries not transmitted — will retry", failCount);
     }
 }
 

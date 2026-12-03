@@ -30,6 +30,12 @@ public interface ILogWatcherService
 
     /// <summary>Événement déclenché pour chaque nouvelle ligne de log capturée.</summary>
     event EventHandler<LogEntry> LogEntryReceived;
+
+    /// <summary>
+    /// Des lignes non lues ont disparu avec leur fichier source (supprimé ou remplacé par l'ATM
+    /// pendant une pause du tampon). Perte réelle : à signaler en alerte critique.
+    /// </summary>
+    event EventHandler<string> SourceDataLost;
 }
 
 /// <summary>
@@ -46,6 +52,18 @@ public interface ITransmissionService
     /// <summary>Vérifie la connectivité avec le serveur distant.</summary>
     Task<bool> TestConnectivityAsync(CancellationToken ct = default);
 
+    /// <summary>Taille actuelle du fichier distant (0 s'il n'existe pas).</summary>
+    Task<long> GetRemoteSizeAsync(string remotePath, CancellationToken ct = default);
+
+    /// <summary>
+    /// Ajoute des lignes à la fin d'un fichier distant de façon IDEMPOTENTE.
+    /// <paramref name="committedBytes"/> est la taille que le fichier distant avait au dernier
+    /// acquittement. L'écriture est réconciliée avec l'état réel du serveur : un append déjà
+    /// effectué (crash avant acquittement) n'est pas répété, un append partiel est complété.
+    /// Retourne la nouvelle taille acquittable (committedBytes + octets des lignes).
+    /// </summary>
+    Task<long> AppendBatchAsync(string remotePath, IReadOnlyList<string> lines, long committedBytes, CancellationToken ct = default);
+
     /// <summary>Vérifie l'intégrité d'un fichier déjà transféré.</summary>
     Task<bool> VerifyRemoteChecksumAsync(string remotePath, string expectedChecksum, CancellationToken ct = default);
 }
@@ -58,6 +76,39 @@ public interface IBufferService
 {
     /// <summary>Enfile une entrée de log dans le tampon.</summary>
     Task EnqueueAsync(LogEntry entry, CancellationToken ct = default);
+
+    /// <summary>
+    /// Enfile des lignes ET avance la position de lecture du fichier source dans UNE SEULE
+    /// transaction : après un crash, soit les deux sont écrits, soit aucun (ni perte, ni doublon).
+    /// </summary>
+    Task EnqueueBatchAsync(IReadOnlyList<LogEntry> entries, string sourceFilePath, long newPosition, CancellationToken ct = default);
+
+    /// <summary>Positions de lecture durables (chemin source → octet).</summary>
+    Task<IReadOnlyDictionary<string, long>> LoadFilePositionsAsync(CancellationToken ct = default);
+
+    /// <summary>Remplace/supprime des positions (null = supprimer). Synchrone : appelé lors d'un renommage.</summary>
+    void ReplaceFilePositions(IReadOnlyDictionary<string, long?> changes);
+
+    /// <summary>Taille distante acquittée d'un flux, ou null si inconnu.</summary>
+    Task<long?> GetRemoteCommittedBytesAsync(string remotePath, CancellationToken ct = default);
+
+    /// <summary>Initialise l'offset acquitté d'un flux inconnu (sans écraser un offset existant).</summary>
+    Task InitRemoteStreamAsync(string remotePath, long committedBytes, CancellationToken ct = default);
+
+    /// <summary>Marque des entrées transmises ET enregistre l'offset distant dans UNE transaction.</summary>
+    Task CompleteBatchAsync(string remotePath, IReadOnlyList<Guid> entryIds, long newCommittedBytes, CancellationToken ct = default);
+
+    /// <summary>
+    /// False si le tampon est plein (plafond, ou espace disque libre insuffisant). L'appelant doit
+    /// alors NE PAS lire ni avancer sa position : les lignes restent dans le fichier source.
+    /// </summary>
+    Task<bool> HasCapacityAsync(CancellationToken ct = default);
+
+    /// <summary>État de capacité courant.</summary>
+    BufferCapacityState CapacityState { get; }
+
+    /// <summary>Déclenché à chaque changement d'état de capacité.</summary>
+    event EventHandler<BufferCapacityState> CapacityStateChanged;
 
     /// <summary>Enfile un fichier à synchroniser.</summary>
     Task EnqueueFileAsync(FileSyncRecord record, CancellationToken ct = default);

@@ -186,5 +186,17 @@ public sealed class RetentionConfig
     public int LocalLogRetentionDays { get; init; } = 30;
     public int BufferedDataRetentionDays { get; init; } = 7;
     public long MaxLocalBufferSizeMb { get; init; } = 500;
+
+    /// <summary>
+    /// Espace disque à toujours laisser libre sur l'ATM. En dessous, la collecte est suspendue :
+    /// un disque saturé peut faire tomber l'application de l'ATM elle-même.
+    /// </summary>
+    public long MinFreeDiskMb { get; init; } = 1024;
+
+    /// <summary>% du plafond à partir duquel on alerte et on purge les lignes déjà envoyées.</summary>
+    public int BufferWarnPercent { get; init; } = 70;
+
+    /// <summary>% du plafond sous lequel la collecte reprend après une pause (hystérésis).</summary>
+    public int BufferResumePercent { get; init; } = 80;
     public bool CompressArchivedLogs { get; init; } = true;
 }

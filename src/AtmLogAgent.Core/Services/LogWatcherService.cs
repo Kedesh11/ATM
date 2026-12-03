@@ -32,6 +32,14 @@ public sealed class LogWatcherService : ILogWatcherService, IDisposable
     private readonly IEncryptionService _encryption;
     private readonly ILogger<LogWatcherService> _logger;
 
+    // Tampon durable : quand il est fourni, lignes + position de lecture sont écrites ensemble
+    // dans une seule transaction (aucune perte, aucun doublon après crash).
+    private readonly IBufferService? _buffer;
+
+    // Sérialise lecture+validation d'un fichier et déplacement de position lors d'un renommage :
+    // sans cela, une position peut être déplacée pendant qu'un lot est validé (doublons).
+    private readonly SemaphoreSlim _ioLock = new(1, 1);
+
     // FileSystemWatcher par répertoire surveillé
     private readonly ConcurrentDictionary<string, FileSystemWatcher> _watchers = new();
 
@@ -47,7 +55,10 @@ public sealed class LogWatcherService : ILogWatcherService, IDisposable
     private readonly Channel<string> _fileEventChannel =
         Channel.CreateBounded<string>(new BoundedChannelOptions(1000)
         {
-            FullMode     = BoundedChannelFullMode.DropOldest,
+            // Wait + TryWrite : si saturé, l'événement est refusé (et re-tenté, voir EnqueueFileEvent)
+            // au lieu d'être perdu en silence. Aucune ligne n'est perdue de toute façon : la lecture
+            // est pilotée par la position durable, pas par le contenu de l'événement.
+            FullMode     = BoundedChannelFullMode.Wait,
             SingleReader = true,
             SingleWriter = false
         });
@@ -72,13 +83,24 @@ public sealed class LogWatcherService : ILogWatcherService, IDisposable
     private bool _disposed;
 
     public event EventHandler<LogEntry>? LogEntryReceived;
+    public event EventHandler<string>? SourceDataLost;
+
+    // Fichiers laissés en partie non lus parce que le tampon était plein : (position, taille vue).
+    // Rien n'est perdu tant que le fichier existe. S'il disparaît avant la reprise, c'est une perte
+    // réelle, que l'on peut établir précisément grâce à la taille mémorisée ici.
+    private readonly ConcurrentDictionary<string, (long Position, long Length)> _pausedBacklog = new();
+
+    /// <summary>Délai avant de retenter un fichier laissé en suspens par un tampon plein.</summary>
+    public TimeSpan PausedRetryDelay { get; set; } = TimeSpan.FromSeconds(30);
 
     public LogWatcherService(
         IOptions<AgentConfiguration> config,
         ILogDiscoveryService discovery,
         IEncryptionService encryption,
-        ILogger<LogWatcherService> logger)
+        ILogger<LogWatcherService> logger,
+        IBufferService? buffer = null)
     {
+        _buffer = buffer;
         _config = config.Value;
         _discovery = discovery;
         _encryption = encryption;
@@ -144,11 +166,7 @@ public sealed class LogWatcherService : ILogWatcherService, IDisposable
             // La position de lecture suit le fichier renommé : sans cela, le fichier
             // archivé serait relu depuis 0 (doublons) et le nouveau fichier portant
             // l'ancien nom hériterait d'une position périmée (premières lignes perdues).
-            if (_filePositions.TryRemove(e.OldFullPath, out var movedPosition))
-            {
-                _filePositions[e.FullPath] = movedPosition;
-                _positionsDirty = true;
-            }
+            MovePositionOnRename(e.OldFullPath, e.FullPath);
             EnqueueFileEvent(e.FullPath);     // lignes restantes de l'archive
             EnqueueFileEvent(e.OldFullPath);  // nouveau fichier éventuel (position 0)
         };
@@ -171,9 +189,52 @@ public sealed class LogWatcherService : ILogWatcherService, IDisposable
         {
             // Le channel est plein (1000 events en attente) : on logue et on
             // abandonne cet event. Le prochain Changed rattrapera les lignes.
+            // Aucun événement n'est abandonné : on le re-tente peu après.
             _logger.LogWarning(
-                "File event channel full — dropped event for {File}",
-                Path.GetFileName(filePath));
+                "File event channel full — retrying event for {File}", Path.GetFileName(filePath));
+            ScheduleRetry(filePath, TimeSpan.FromSeconds(1));
+        }
+    }
+
+    private void ScheduleRetry(string filePath, TimeSpan delay)
+    {
+        if (_disposed) return;
+        _ = Task.Delay(delay).ContinueWith(_ =>
+        {
+            if (!_disposed) _fileEventChannel.Writer.TryWrite(filePath);
+        }, TaskScheduler.Default);
+    }
+
+    /// <summary>
+    /// Une position suit le fichier renommé, en mémoire ET dans le tampon durable (sinon un
+    /// redémarrage relirait l'archive depuis 0 : doublons). Exécuté sous _ioLock.
+    /// </summary>
+    private void MovePositionOnRename(string oldPath, string newPath)
+    {
+        _ioLock.Wait();
+        try
+        {
+            var moved = _filePositions.TryRemove(oldPath, out var movedPosition);
+            if (moved) _filePositions[newPath] = movedPosition;
+            if (_pausedBacklog.TryRemove(oldPath, out var backlog)) _pausedBacklog[newPath] = backlog;
+            _positionsDirty = true;
+
+            if (_buffer is not null)
+            {
+                _buffer.ReplaceFilePositions(new Dictionary<string, long?>
+                {
+                    [oldPath] = null,
+                    [newPath] = moved ? movedPosition : null
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to persist position move {Old} → {New}", oldPath, newPath);
+        }
+        finally
+        {
+            _ioLock.Release();
         }
     }
 
@@ -196,8 +257,10 @@ public sealed class LogWatcherService : ILogWatcherService, IDisposable
                 catch (OperationCanceledException) { break; }
                 catch (Exception ex)
                 {
-                    _logger.LogError(ex, "Error processing file event: {Path}", filePath);
-                    // On continue le traitement des autres fichiers en attente
+                    _logger.LogError(ex, "Error processing file event: {Path} — will retry", filePath);
+                    // La position n'a pas avancé : aucune ligne perdue. On relit ce fichier plus tard,
+                    // même si l'ATM n'y écrit plus (sinon aucun nouvel événement ne le rattraperait).
+                    ScheduleRetry(filePath, TimeSpan.FromSeconds(5));
                 }
             }
         }
@@ -259,7 +322,26 @@ public sealed class LogWatcherService : ILogWatcherService, IDisposable
 
     private async Task ReadNewLinesAsync(string filePath, CancellationToken ct)
     {
-        if (!File.Exists(filePath)) return;  // renommé/supprimé entre l'événement et la lecture
+        await _ioLock.WaitAsync(ct);
+        try
+        {
+            await ReadNewLinesCoreAsync(filePath, ct);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    private async Task ReadNewLinesCoreAsync(string filePath, CancellationToken ct)
+    {
+        if (!File.Exists(filePath))
+        {
+            // Renommé/supprimé entre l'événement et la lecture. Si des lignes n'avaient pas pu être
+            // lues (tampon plein), elles sont définitivement perdues : on le dit.
+            ReportLostIfBacklogged(filePath, "file deleted");
+            return;
+        }
 
         using var stream = await OpenFileWithRetryAsync(filePath, ct);
         if (stream is null) return;
@@ -267,21 +349,35 @@ public sealed class LogWatcherService : ILogWatcherService, IDisposable
         var lastPosition = _filePositions.GetOrAdd(filePath, 0L);
         if (stream.Length < lastPosition)
         {
+            ReportLostIfBacklogged(filePath, "file truncated or replaced");
             // Fichier tronqué ou remplacé par un nouveau fichier plus petit : on repart de 0.
             _logger.LogInformation("File {File} was truncated/replaced — resetting read position",
                 Path.GetFileName(filePath));
             lastPosition = 0;
         }
-        if (stream.Length == lastPosition) return;  // Rien de nouveau
+        if (stream.Length == lastPosition)
+        {
+            _pausedBacklog.TryRemove(filePath, out _);
+            return;  // Rien de nouveau
+        }
 
         stream.Seek(lastPosition, SeekOrigin.Begin);
 
         var linesRead = 0;
         var buffer = new byte[ReadChunkBytes];
         var carry = 0;  // octets d'une ligne incomplète conservés en tête de buffer
+        var suspended = false;
 
         while (!ct.IsCancellationRequested)
         {
+            // Tampon plein : on s'arrête AVANT de lire/avancer. Les lignes restent dans le fichier
+            // source, la position ne bouge pas ; la lecture reprendra d'ici quand la place reviendra.
+            if (_buffer is not null && !await _buffer.HasCapacityAsync(ct))
+            {
+                suspended = true;
+                break;
+            }
+
             var read = await stream.ReadAsync(buffer.AsMemory(carry, buffer.Length - carry), ct);
             if (read == 0) break;
             var available = carry + read;
@@ -303,32 +399,73 @@ public sealed class LogWatcherService : ILogWatcherService, IDisposable
                 offset = 3;  // BOM UTF-8
 
             var text = Encoding.UTF8.GetString(buffer, offset, consumed - offset);
+            var batch = new List<LogEntry>();
             foreach (var rawLine in text.Split('\n'))
             {
                 var line = rawLine.TrimEnd('\r');
                 if (string.IsNullOrWhiteSpace(line)) continue;
-                PublishLine(filePath, line);
-                linesRead++;
+                batch.Add(BuildEntry(filePath, line));
             }
 
-            lastPosition += consumed;
+            var newPosition = lastPosition + consumed;
+
+            // ── POINT DE VALIDATION ───────────────────────────────────────────
+            // Lignes + nouvelle position sont écrites ENSEMBLE et durablement. Si cet appel
+            // échoue ou si l'agent s'arrête ici, la position n'a pas bougé : la même plage
+            // sera relue (rien de perdu) et rien n'a été enregistré (rien de dupliqué).
+            if (_buffer is not null)
+                await _buffer.EnqueueBatchAsync(batch, filePath, newPosition, ct);
+
+            _filePositions[filePath] = newPosition;
+            lastPosition = newPosition;
             carry = available - consumed;
             if (carry > 0) Buffer.BlockCopy(buffer, consumed, buffer, 0, carry);
+
+            // Notification APRÈS validation durable (le SyncWorker réagit à l'EOP)
+            foreach (var entry in batch)
+                LogEntryReceived?.Invoke(this, entry);
+            linesRead += batch.Count;
+        }
+
+        if (suspended)
+        {
+            if (_pausedBacklog.TryAdd(filePath, (lastPosition, stream.Length)))
+                _logger.LogWarning(
+                    "Buffer full — reading of {File} suspended at byte {Pos} ({Unread:N0} bytes left in the source file)",
+                    Path.GetFileName(filePath), lastPosition, stream.Length - lastPosition);
+            else
+                _pausedBacklog[filePath] = (lastPosition, stream.Length);
+            ScheduleRetry(filePath, PausedRetryDelay);   // aucun nouvel événement ne viendrait sinon
+        }
+        else
+        {
+            if (_pausedBacklog.TryRemove(filePath, out _))
+                _logger.LogInformation("Buffer capacity back — caught up {File}", Path.GetFileName(filePath));
         }
 
         _filePositions[filePath] = lastPosition;
 
         if (linesRead > 0)
         {
-            // Marquer les positions comme modifiées : le timer les persistera
-            // dans les prochaines 30 secondes (P2.3 : évite l'usure flash).
             _positionsDirty = true;
             _logger.LogDebug("Read {Count} new line(s) from {File}",
                 linesRead, Path.GetFileName(filePath));
         }
     }
 
-    private void PublishLine(string filePath, string line)
+    private void ReportLostIfBacklogged(string filePath, string reason)
+    {
+        if (!_pausedBacklog.TryRemove(filePath, out var backlog)) return;
+
+        var message =
+            $"DATA LOSS: {Path.GetFileName(filePath)} ({reason}) while the buffer was full; " +
+            $"bytes {backlog.Position}..{backlog.Length} were never collected.";
+        _logger.LogCritical("{Message}", message);
+        _positionsDirty = true;
+        SourceDataLost?.Invoke(this, message);
+    }
+
+    private LogEntry BuildEntry(string filePath, string line)
     {
         var format     = _discovery.DetectFormat(filePath);
         var logDate    = TryExtractTimestamp(line, filePath);
@@ -344,7 +481,7 @@ public sealed class LogWatcherService : ILogWatcherService, IDisposable
                 isEop = true;
         }
 
-        LogEntryReceived?.Invoke(this, new LogEntry
+        return new LogEntry
         {
             AtmId          = _config.Atm.AtmId,
             SourceFilePath = filePath,
@@ -354,7 +491,7 @@ public sealed class LogWatcherService : ILogWatcherService, IDisposable
             RemotePath     = remotePath,
             Checksum       = checksum,
             IsEndOfPeriod  = isEop
-        });
+        };
     }
 
     /// <summary>
@@ -390,6 +527,10 @@ public sealed class LogWatcherService : ILogWatcherService, IDisposable
 
     private async Task SavePositionsAsync(CancellationToken ct)
     {
+        // Avec le tampon durable, les positions sont déjà validées avec chaque lot :
+        // positions.dat n'est plus écrit (il ne sert plus qu'à migrer d'anciennes installations).
+        if (_buffer is not null) { _positionsDirty = false; return; }
+
         await _positionLock.WaitAsync(ct);
         try
         {
@@ -429,6 +570,23 @@ public sealed class LogWatcherService : ILogWatcherService, IDisposable
 
     private async Task LoadPositionsAsync(CancellationToken ct)
     {
+        // Positions durables du tampon : prioritaires (écrites avec les lignes)
+        if (_buffer is not null)
+        {
+            try
+            {
+                foreach (var (path, pos) in await _buffer.LoadFilePositionsAsync(ct))
+                    _filePositions[path] = pos;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // Ne JAMAIS démarrer « de zéro » : on relirait tout l'historique (doublons massifs).
+                _logger.LogCritical(ex, "Cannot load durable file positions — refusing to start watching");
+                throw;
+            }
+        }
+
+        // Migration : ancien positions.dat, uniquement pour les fichiers absents du tampon
         if (!File.Exists(_positionsFilePath)) return;
         try
         {
@@ -439,7 +597,7 @@ public sealed class LogWatcherService : ILogWatcherService, IDisposable
             if (positions is null) return;
 
             foreach (var (path, pos) in positions)
-                _filePositions[path] = pos;
+                _filePositions.TryAdd(path, pos);
 
             _logger.LogInformation("Loaded {Count} file positions from disk", positions.Count);
         }
@@ -526,5 +684,6 @@ public sealed class LogWatcherService : ILogWatcherService, IDisposable
         }
         _watchers.Clear();
         _positionLock.Dispose();
+        _ioLock.Dispose();
     }
 }
