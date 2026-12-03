@@ -17,13 +17,15 @@ public sealed class AgentConfiguration
 
 /// <summary>
 /// Identité unique de l'ATM — utilisée pour construire l'arborescence de stockage.
-/// Exemple : BGFI/GABON/LIBREVILLE/AGENCE-CENTRE/ATM_10/...
-/// Hiérarchie : Banque / Pays / Ville / Agence / ATM — un ATM est rattaché à une agence.
+/// Exemple : BGFI/GABON/ESTUAIRE/LIBREVILLE/AGENCE-CENTRE/ATM_10/...
+/// Hiérarchie : Banque / Pays / Province / Ville / Agence / ATM — un ATM est rattaché à une agence.
 ///
 /// ── REMPLISSAGE AUTOMATIQUE (aucune saisie humaine requise) ────────────────
 ///   BankName → fichier de provisionnement bancaire (provisioning.conf)
 ///   Country  → géolocalisation IP automatique (ip-api.com)
 ///   City     → géolocalisation IP automatique
+///   Province → fichier de provisionnement (Province=) — non détectable ;
+///              à défaut, le segment vaut "SANS-PROVINCE" (profondeur du chemin constante)
 ///   Agency   → fichier de provisionnement (Agency=) — non détectable ;
 ///              à défaut, le segment vaut "SANS-AGENCE" (profondeur du chemin constante)
 ///   AtmId    → numéro de série hardware / adresse MAC / hostname
@@ -38,6 +40,15 @@ public sealed class AtmIdentity
 
     /// <summary>Pays de l'ATM. "AUTO" = détecté par géolocalisation IP.</summary>
     public string Country   { get; init; } = "AUTO";
+
+    /// <summary>
+    /// Province (ou région administrative) de l'ATM, entre le pays et la ville. "AUTO" (ou vide) =
+    /// lue dans provisioning.conf (Province=), sinon <see cref="UnassignedProvince"/>.
+    /// </summary>
+    public string Province  { get; init; } = "AUTO";
+
+    /// <summary>Segment utilisé quand aucune province n'est renseignée (garde un chemin de profondeur fixe).</summary>
+    public const string UnassignedProvince = "SANS-PROVINCE";
 
     /// <summary>Ville de l'ATM. "AUTO" = détectée par géolocalisation IP.</summary>
     public string City      { get; init; } = "AUTO";
@@ -62,12 +73,13 @@ public sealed class AtmIdentity
 
     /// <summary>
     /// Construit le préfixe de chemin normalisé pour cet ATM.
-    /// Ex : BGFI/GABON/LIBREVILLE/AGENCE-CENTRE/ATM-001A2B3C4D5E
+    /// Ex : BGFI/GABON/ESTUAIRE/LIBREVILLE/AGENCE-CENTRE/ATM-001A2B3C4D5E
     /// </summary>
     public string GetBasePath() =>
         Path.Combine(
             Sanitize(BankName),
             Sanitize(Country),
+            Sanitize(IsAuto(Province) ? UnassignedProvince : Province),
             Sanitize(City),
             Sanitize(IsAuto(Agency) ? UnassignedAgency : Agency),
             Sanitize(AtmId)
@@ -81,6 +93,7 @@ public sealed class AtmIdentity
     {
         BankName     = IsAuto(BankName)  ? r.BankName  : BankName,
         Country      = IsAuto(Country)   ? r.Country   : Country,
+        Province     = IsAuto(Province)  ? (r.Province ?? "AUTO") : Province,
         City         = IsAuto(City)      ? r.City      : City,
         Agency       = IsAuto(Agency)    ? (r.Agency ?? "AUTO") : Agency,
         AtmId        = IsAuto(AtmId)     ? r.AtmId     : AtmId,

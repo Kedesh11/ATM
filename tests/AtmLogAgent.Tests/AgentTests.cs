@@ -117,15 +117,15 @@ public sealed class EncryptionServiceTests : IDisposable
 public sealed class AtmIdentityTests
 {
     [Theory]
-    [InlineData("BGFI",    "GABON",   "LIBREVILLE",  "AGENCE-CENTRE", "ATM_001", "BGFI/GABON/LIBREVILLE/AGENCE-CENTRE/ATM_001")]
-    [InlineData("BGFI",    "GABON",   "PORT-GENTIL", "AGENCE-PORT",   "ATM_010", "BGFI/GABON/PORT-GENTIL/AGENCE-PORT/ATM_010")]
-    [InlineData("UBA",     "CAMEROUN","DOUALA",      "AKWA",          "ATM_007", "UBA/CAMEROUN/DOUALA/AKWA/ATM_007")]
+    [InlineData("BGFI",    "GABON",   "ESTUAIRE",    "LIBREVILLE",  "AGENCE-CENTRE", "ATM_001", "BGFI/GABON/ESTUAIRE/LIBREVILLE/AGENCE-CENTRE/ATM_001")]
+    [InlineData("BGFI",    "GABON",   "OGOOUE-MARITIME", "PORT-GENTIL", "AGENCE-PORT", "ATM_010", "BGFI/GABON/OGOOUE-MARITIME/PORT-GENTIL/AGENCE-PORT/ATM_010")]
+    [InlineData("UBA",     "CAMEROUN","LITTORAL",    "DOUALA",      "AKWA",          "ATM_007", "UBA/CAMEROUN/LITTORAL/DOUALA/AKWA/ATM_007")]
     public void GetBasePath_ShouldReturnNormalizedPath(
-        string bank, string country, string city, string agency, string atmId, string expected)
+        string bank, string country, string province, string city, string agency, string atmId, string expected)
     {
         var identity = new AtmIdentity
         {
-            BankName = bank, Country = country,
+            BankName = bank, Country = country, Province = province,
             City = city, Agency = agency, AtmId = atmId
         };
 
@@ -155,11 +155,11 @@ public sealed class AtmIdentityTests
     {
         var identity = new AtmIdentity
         {
-            BankName = "bgfi", Country = "gabon",
+            BankName = "bgfi", Country = "gabon", Province = "estuaire",
             City = "libreville", Agency = "agence-centre", AtmId = "atm_001"
         };
 
-        identity.GetBasePath().Should().Be("BGFI/GABON/LIBREVILLE/AGENCE-CENTRE/ATM_001");
+        identity.GetBasePath().Should().Be("BGFI/GABON/ESTUAIRE/LIBREVILLE/AGENCE-CENTRE/ATM_001");
     }
 
     [Theory]
@@ -170,12 +170,41 @@ public sealed class AtmIdentityTests
     {
         var identity = new AtmIdentity
         {
-            BankName = "BGFI", Country = "GABON", City = "LIBREVILLE",
+            BankName = "BGFI", Country = "GABON", Province = "ESTUAIRE", City = "LIBREVILLE",
             Agency = agency, AtmId = "ATM_001"
         };
 
         // La profondeur du chemin reste constante pour les consommateurs
-        identity.GetBasePath().Should().Be("BGFI/GABON/LIBREVILLE/SANS-AGENCE/ATM_001");
+        identity.GetBasePath().Should().Be("BGFI/GABON/ESTUAIRE/LIBREVILLE/SANS-AGENCE/ATM_001");
+    }
+
+    [Theory]
+    [InlineData("AUTO")]
+    [InlineData("")]
+    [InlineData("  ")]
+    public void GetBasePath_WithoutProvince_ShouldUseUnassignedSegment(string province)
+    {
+        var identity = new AtmIdentity
+        {
+            BankName = "BGFI", Country = "GABON", Province = province, City = "LIBREVILLE",
+            Agency = "AGENCE-CENTRE", AtmId = "ATM_001"
+        };
+
+        identity.GetBasePath().Should().Be("BGFI/GABON/SANS-PROVINCE/LIBREVILLE/AGENCE-CENTRE/ATM_001");
+    }
+
+    [Fact]
+    public void WithResolution_ShouldTakeProvinceFromProvisioning_ButKeepExplicitConfig()
+    {
+        var resolution = new AtmLogAgent.Core.Interfaces.AtmIdentityResolution
+        {
+            AtmId = "ATM-HW", BankName = "BGFI", Country = "GABON", City = "LIBREVILLE",
+            Province = "ESTUAIRE",
+            AtmIdSource = "hardware_serial", LocationSource = "config", BankSource = "config"
+        };
+
+        new AtmIdentity().WithResolution(resolution).Province.Should().Be("ESTUAIRE");
+        new AtmIdentity { Province = "LITTORAL" }.WithResolution(resolution).Province.Should().Be("LITTORAL");
     }
 
     [Fact]
@@ -197,11 +226,11 @@ public sealed class AtmIdentityTests
     {
         var identity = new AtmIdentity
         {
-            BankName = "BGFI", Country = "GABON", City = "LIBREVILLE",
+            BankName = "BGFI", Country = "GABON", Province = "ESTUAIRE", City = "LIBREVILLE",
             Agency = "AGENCE/CENTRE*1", AtmId = "ATM_001"
         };
 
-        identity.GetBasePath().Should().Be("BGFI/GABON/LIBREVILLE/AGENCE-CENTRE1/ATM_001");
+        identity.GetBasePath().Should().Be("BGFI/GABON/ESTUAIRE/LIBREVILLE/AGENCE-CENTRE1/ATM_001");
     }
 }
 
@@ -215,7 +244,7 @@ public sealed class LogDiscoveryServiceTests
     {
         Atm = new AtmIdentity
         {
-            BankName = "BGFI", Country = "GABON",
+            BankName = "BGFI", Country = "GABON", Province = "ESTUAIRE",
             City = "LIBREVILLE", Agency = "AGENCE-CENTRE", AtmId = "ATM_001"
         },
         Transmission = new TransmissionConfig
@@ -248,14 +277,14 @@ public sealed class LogDiscoveryServiceTests
     [Fact]
     public void BuildRemotePath_ShouldFollowNormalizedStructure()
     {
-        // Structure attendue : BGFI/GABON/LIBREVILLE/AGENCE-CENTRE/ATM_001/YYYY/MM/DD/filename.log
+        // Structure attendue : BGFI/GABON/ESTUAIRE/LIBREVILLE/AGENCE-CENTRE/ATM_001/YYYY/MM/DD/filename.log
         var options = Microsoft.Extensions.Options.Options.Create(BuildConfig());
         var sut = new LogDiscoveryService(options, NullLogger<LogDiscoveryService>.Instance);
 
         var logDate = new DateTime(2025, 1, 1, 15, 30, 45, DateTimeKind.Utc);
         var remotePath = sut.BuildRemotePath("/opt/atm/logs/journal.jrn", logDate);
 
-        remotePath.Should().StartWith("BGFI/GABON/LIBREVILLE/AGENCE-CENTRE/ATM_001/2025/01/01/");
+        remotePath.Should().StartWith("BGFI/GABON/ESTUAIRE/LIBREVILLE/AGENCE-CENTRE/ATM_001/2025/01/01/");
         remotePath.Should().EndWith("journal.jrn");
         remotePath.Should().NotContain("\\", "les chemins distants doivent utiliser des slashes Unix");
     }

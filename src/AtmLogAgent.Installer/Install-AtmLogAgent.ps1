@@ -14,6 +14,8 @@
     Nom de la banque (ex: BGFI)
 .PARAMETER Country
     Pays (ex: GABON)
+.PARAMETER Province
+    Province (dossier entre le pays et la ville). AUTO = SANS-PROVINCE.
 .PARAMETER Agency
     Agence de rattachement de l'ATM (dossier entre la ville et l'ATM). AUTO = SANS-AGENCE.
 .PARAMETER City
@@ -35,6 +37,7 @@ param(
     [string]$InstallPath   = "C:\Program Files\AtmLogAgent",
     [string]$BankName      = "AUTO",
     [string]$Country       = "AUTO",
+    [string]$Province      = "AUTO",
     [string]$City          = "AUTO",
     [string]$Agency        = "AUTO",
     [string]$AtmId         = "AUTO",
@@ -93,6 +96,7 @@ $configContent = @"
     "Atm": {
       "BankName": "$BankName",
       "Country": "$Country",
+      "Province": "$Province",
       "City": "$City",
       "Agency": "$Agency",
       "AtmId": "$AtmId",
@@ -215,7 +219,7 @@ Write-Host "══════════════════════�
 Write-Host "  Installation terminée !" -ForegroundColor Green
 Write-Host "═══════════════════════════════════════════════" -ForegroundColor Cyan
 Write-Host ""
-Write-Host "  ATM          : $BankName / $Country / $City / $Agency / $AtmId" -ForegroundColor White
+Write-Host "  ATM          : $BankName / $Country / $Province / $City / $Agency / $AtmId" -ForegroundColor White
 Write-Host "  Service      : $ServiceName ($($svc.Status))" -ForegroundColor White
 Write-Host "  Installation : $InstallPath" -ForegroundColor White
 Write-Host "  Données      : $DataPath" -ForegroundColor White

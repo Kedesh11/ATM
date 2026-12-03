@@ -51,6 +51,7 @@ public sealed class AtmIdentityResolverService : IAtmIdentityResolver
         string? BankName,
         string? Country,
         string? City,
+        string? Province,
         string? Agency,
         string? BankCode,
         string? Region);
@@ -99,6 +100,7 @@ public sealed class AtmIdentityResolverService : IAtmIdentityResolver
             BankName       = bankName,
             Country        = country,
             City           = city,
+            Province       = provisioning?.Province,
             Agency         = provisioning?.Agency,
             Manufacturer   = manufacturer,
             Model          = model,
@@ -109,9 +111,15 @@ public sealed class AtmIdentityResolverService : IAtmIdentityResolver
 
         _logger.LogInformation(
             "ATM identity resolved — AtmId={AtmId} ({AtmIdSrc}) | " +
-            "Bank={Bank} ({BankSrc}) | {Country}/{City} ({LocSrc}) | Agency={Agency}",
-            atmId, atmIdSource, bankName, bankSource, country, city, locationSource,
+            "Bank={Bank} ({BankSrc}) | {Country}/{Province}/{City} ({LocSrc}) | Agency={Agency}",
+            atmId, atmIdSource, bankName, bankSource, country,
+            provisioning?.Province ?? AtmIdentity.UnassignedProvince, city, locationSource,
             provisioning?.Agency ?? AtmIdentity.UnassignedAgency);
+
+        if (string.IsNullOrWhiteSpace(provisioning?.Province) && IsProvinceUnset())
+            _logger.LogWarning(
+                "No province configured — files will be stored under '{Segment}'. " +
+                "Add Province=<name> to provisioning.conf.", AtmIdentity.UnassignedProvince);
 
         if (string.IsNullOrWhiteSpace(provisioning?.Agency) && IsAgencyUnset())
             _logger.LogWarning(
@@ -131,6 +139,10 @@ public sealed class AtmIdentityResolverService : IAtmIdentityResolver
     // ──────────────────────────────────────────────────────────────
     // AtmId : numéro de série hardware → MAC → hostname
     // ──────────────────────────────────────────────────────────────
+
+    private bool IsProvinceUnset() =>
+        string.IsNullOrWhiteSpace(_config.Atm.Province)
+        || _config.Atm.Province.Equals("AUTO", StringComparison.OrdinalIgnoreCase);
 
     private bool IsAgencyUnset() =>
         string.IsNullOrWhiteSpace(_config.Atm.Agency)
@@ -487,6 +499,8 @@ public sealed class AtmIdentityResolverService : IAtmIdentityResolver
                 var city = data.GetValueOrDefault("City")
                     ?? data.GetValueOrDefault("Ville");
 
+                var province = data.GetValueOrDefault("Province");
+
                 var agency = data.GetValueOrDefault("Agency")
                     ?? data.GetValueOrDefault("Agence");
 
@@ -494,6 +508,7 @@ public sealed class AtmIdentityResolverService : IAtmIdentityResolver
                     BankName: bankName?.ToUpperInvariant(),
                     Country:  country?.ToUpperInvariant(),
                     City:     city?.ToUpperInvariant(),
+                    Province: province?.ToUpperInvariant(),
                     Agency:   agency?.ToUpperInvariant(),
                     BankCode: data.GetValueOrDefault("BankCode") ?? data.GetValueOrDefault("Bank_Code"),
                     Region:   data.GetValueOrDefault("Region"));

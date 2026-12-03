@@ -13,8 +13,12 @@
 # ============================================================
 
 # Nom de la banque (OBLIGATOIRE)
-# Arborescence SFTP : BANQUE/PAYS/VILLE/AGENCE/ATM/AAAA/MM/JJ — ex. BGFI/GABON/LIBREVILLE/AGENCE-CENTRE/ATM-xxx
+# Arborescence SFTP : BANQUE/PAYS/PROVINCE/VILLE/AGENCE/ATM/AAAA/MM/JJ — ex. BGFI/GABON/ESTUAIRE/LIBREVILLE/AGENCE-CENTRE/ATM-xxx
 BankName=BGFI
+
+# Province de l'ATM (RECOMMANDÉ — non détectable automatiquement).
+# Sans cette valeur, les fichiers sont rangés sous le dossier « SANS-PROVINCE ».
+Province=ESTUAIRE
 
 # Agence de rattachement de l'ATM (RECOMMANDÉ — non détectable automatiquement).
 # Sans cette valeur, les fichiers sont rangés sous le dossier « SANS-AGENCE ».

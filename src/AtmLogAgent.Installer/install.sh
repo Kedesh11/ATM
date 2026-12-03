@@ -15,6 +15,7 @@ SERVICE_USER="atm-agent"
 
 BANK_NAME="${ATM_BANK:-AUTO}"
 COUNTRY="${ATM_COUNTRY:-AUTO}"
+PROVINCE="${ATM_PROVINCE:-AUTO}"
 CITY="${ATM_CITY:-AUTO}"
 AGENCY="${ATM_AGENCY:-AUTO}"
 ATM_ID="${ATM_ID:-AUTO}"
@@ -102,6 +103,7 @@ cat > "$INSTALL_DIR/appsettings.json" <<EOF
     "Atm": {
       "BankName": "$BANK_NAME",
       "Country": "$COUNTRY",
+      "Province": "$PROVINCE",
       "City": "$CITY",
       "Agency": "$AGENCY",
       "AtmId": "$ATM_ID",
@@ -258,7 +260,7 @@ echo -e "${CYAN}═════════════════════�
 echo -e "${GREEN}  Installation terminée !${NC}"
 echo -e "${CYAN}═══════════════════════════════════════════════${NC}"
 echo ""
-echo "  ATM          : $BANK_NAME / $COUNTRY / $CITY / $AGENCY / $ATM_ID"
+echo "  ATM          : $BANK_NAME / $COUNTRY / $PROVINCE / $CITY / $AGENCY / $ATM_ID"
 echo "  Service      : $SERVICE_NAME ($STATUS)"
 echo "  Installation : $INSTALL_DIR"
 echo "  Données      : $DATA_DIR"

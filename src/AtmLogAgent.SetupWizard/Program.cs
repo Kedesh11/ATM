@@ -24,6 +24,7 @@ internal sealed class SetupWizardForm : Form
     private readonly TextBox _serviceName = new();
     private readonly TextBox _bankName = new();
     private readonly TextBox _country = new();
+    private readonly TextBox _province = new();
     private readonly TextBox _city = new();
     private readonly TextBox _agency = new();
     private readonly TextBox _atmId = new();
@@ -134,6 +135,7 @@ internal sealed class SetupWizardForm : Form
 
         AddTextRow(table, "Banque", _bankName);
         AddTextRow(table, "Pays", _country);
+        AddTextRow(table, "Province", _province);
         AddTextRow(table, "Ville", _city);
         AddTextRow(table, "Agence", _agency);
         _atmId.ReadOnly = true;
@@ -264,6 +266,7 @@ internal sealed class SetupWizardForm : Form
 
         _bankName.Text = "AUTO";
         _country.Text = "AUTO";
+        _province.Text = "AUTO";
         _city.Text = "AUTO";
         _agency.Text = "AUTO";
         _atmId.Text = "AUTO - resolu par l'agent au demarrage";
@@ -437,6 +440,7 @@ internal sealed class SetupWizardForm : Form
                 {
                     BankName = Clean(_bankName.Text, "AUTO"),
                     Country = Clean(_country.Text, "AUTO"),
+                    Province = Clean(_province.Text, "AUTO"),
                     City = Clean(_city.Text, "AUTO"),
                     Agency = Clean(_agency.Text, "AUTO"),
                     AtmId = "AUTO",
@@ -544,6 +548,7 @@ internal sealed class SetupWizardForm : Form
     {
         var bank = Clean(_bankName.Text, "AUTO");
         var country = Clean(_country.Text, "AUTO");
+        var province = Clean(_province.Text, "AUTO");
         var city = Clean(_city.Text, "AUTO");
         var agency = Clean(_agency.Text, "AUTO");
 
@@ -552,6 +557,7 @@ internal sealed class SetupWizardForm : Form
             "# Fichier genere par AtmLogAgent.SetupWizard",
             $"BankName={bank}",
             $"Country={country}",
+            $"Province={province}",
             $"City={city}",
             $"Agency={agency}",
             $"BankCode={bank}",
