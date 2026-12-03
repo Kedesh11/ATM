@@ -80,7 +80,13 @@ try
         var logger = sp.GetRequiredService<ILogger<EncryptionService>>();
         var config = sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<AgentConfiguration>>();
         var keyPath = config.Value.Security.LocalEncryptionKeyId;  // Chemin ou référence
-        return new EncryptionService(logger, File.Exists(keyPath) ? keyPath : null);
+        // Un chemin absolu configuré est TOUJOURS utilisé, même si le fichier n'existe pas
+        // encore : la clé y est alors créée. Sinon elle serait générée dans l'emplacement
+        // par défaut (système de fichiers éphémère d'un conteneur), et le tampon chiffré,
+        // lui persistant, deviendrait illisible à la recréation du conteneur.
+        var useConfiguredPath = !string.IsNullOrWhiteSpace(keyPath)
+            && (File.Exists(keyPath) || Path.IsPathRooted(keyPath));
+        return new EncryptionService(logger, useConfiguredPath ? keyPath : null);
     });
 
     builder.Services.AddSingleton<ILogDiscoveryService, LogDiscoveryService>();

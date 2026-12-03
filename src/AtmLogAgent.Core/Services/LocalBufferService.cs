@@ -128,10 +128,12 @@ public sealed class LocalBufferService : IBufferService, IAsyncDisposable
     {
         await EnsureInitializedAsync(ct);
         var results = new List<LogEntry>();
+        var undecryptable = new List<string>();
 
         await ExecuteAsync(async (conn, ct) =>
         {
-            await using var cmd = conn.CreateCommand();
+            await using (var cmd = conn.CreateCommand())
+            {
             cmd.CommandText = """
                 SELECT id, atm_id, source_file_path, content_encrypted, format,
                        captured_utc, log_timestamp_utc, remote_path, checksum, retry_count, status
@@ -150,7 +152,18 @@ public sealed class LocalBufferService : IBufferService, IAsyncDisposable
             while (await reader.ReadAsync(ct))
             {
                 var encryptedContent = reader.GetString(3);
-                var decryptedContent = _encryption.DecryptString(encryptedContent);
+                string decryptedContent;
+                try
+                {
+                    decryptedContent = _encryption.DecryptString(encryptedContent);
+                }
+                catch (System.Security.Cryptography.CryptographicException)
+                {
+                    // Entrée chiffrée avec une clé qui n'existe plus : illisible à jamais.
+                    // On l'écarte au lieu de faire échouer (et boucler) toute la transmission.
+                    undecryptable.Add(reader.GetString(0));
+                    continue;
+                }
 
                 results.Add(new LogEntry
                 {
@@ -167,7 +180,29 @@ public sealed class LocalBufferService : IBufferService, IAsyncDisposable
                     Status = (TransmissionStatus)reader.GetInt32(10)
                 });
             }
+            }
+
+            // Lecteur fermé : abandonner les entrées illisibles pour qu'elles ne soient plus relues
+            foreach (var id in undecryptable)
+            {
+                await using var upd = conn.CreateCommand();
+                upd.CommandText = """
+                    UPDATE log_entries
+                    SET status = @abandoned, error_message = @err
+                    WHERE id = @id
+                    """;
+                upd.Parameters.AddWithValue("@abandoned", (int)TransmissionStatus.Abandoned);
+                upd.Parameters.AddWithValue("@err", "undecryptable: encryption key changed or lost");
+                upd.Parameters.AddWithValue("@id", id);
+                await upd.ExecuteNonQueryAsync(ct);
+            }
         }, ct);
+
+        if (undecryptable.Count > 0)
+            _logger.LogWarning(
+                "{Count} buffered entr{Suffix} could not be decrypted (encryption key changed or lost) and {Verb} abandoned. " +
+                "The next full sync re-sends complete files.",
+                undecryptable.Count, undecryptable.Count == 1 ? "y" : "ies", undecryptable.Count == 1 ? "was" : "were");
 
         return results;
     }
