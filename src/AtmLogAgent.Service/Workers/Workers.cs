@@ -234,7 +234,7 @@ public sealed class SyncWorker : BackgroundService
                 ct.ThrowIfCancellationRequested();
                 var fi = new FileInfo(file);
                 var checksum = await _encryption.ComputeFileChecksumAsync(file, ct);
-                var remotePath = _discovery.BuildRemotePath(file, fi.LastWriteTimeUtc);
+                var remotePath = _discovery.BuildRemotePath(file, fi.LastWriteTime);
 
                 var record = new FileSyncRecord
                 {

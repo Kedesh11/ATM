@@ -261,6 +261,21 @@ public sealed class LogDiscoveryServiceTests
     }
 
     [Fact]
+    public void BuildRemotePath_WithoutDate_ShouldUseAtmLocalDate()
+    {
+        var options = Microsoft.Extensions.Options.Options.Create(BuildConfig());
+        var sut = new LogDiscoveryService(options, NullLogger<LogDiscoveryService>.Instance);
+
+        var before = DateTime.Now.Date;
+        var remotePath = sut.BuildRemotePath("/opt/atm/logs/current.jrn");
+        var after = DateTime.Now.Date;
+
+        remotePath.Should().Match(p =>
+            p.Contains($"/{before:yyyy}/{before:MM}/{before:dd}/") ||
+            p.Contains($"/{after:yyyy}/{after:MM}/{after:dd}/"));
+    }
+
+    [Fact]
     public void BuildRemotePath_WithFilenameContainingSpecialChars_ShouldSanitize()
     {
         var options = Microsoft.Extensions.Options.Options.Create(BuildConfig());

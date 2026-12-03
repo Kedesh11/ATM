@@ -154,7 +154,7 @@ public sealed class LogDiscoveryService : ILogDiscoveryService
         }
 
         // Priorité 2 : date passée en paramètre (ex: LastWriteTime du fichier)
-        var date = logDate ?? DateTime.UtcNow;
+        var date = logDate ?? DateTime.Now;   // date locale de l'ATM, comme le fichier tournant
         return string.Join("/",
             basePath,
             date.ToString("yyyy"),

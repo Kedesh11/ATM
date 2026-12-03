@@ -501,7 +501,7 @@ public sealed class LogWatcherService : ILogWatcherService, IDisposable
             return fileDate.AddHours(h).AddMinutes(m).AddSeconds(s);
         }
 
-        return DateTime.UtcNow.Date.AddHours(h).AddMinutes(m).AddSeconds(s);
+        return DateTime.Now.Date.AddHours(h).AddMinutes(m).AddSeconds(s);
     }
 
     public void Dispose()
