@@ -35,6 +35,26 @@ public sealed class LocalBufferService : IBufferService, IAsyncDisposable
         _dbPath = Path.Combine(baseDir, "AtmLogAgent", "buffer.db");
     }
 
+    /// <summary>
+    /// Recalcule le préfixe (BANQUE/PAYS/PROVINCE/VILLE/AGENCE/ATM) d'un chemin distant mis en file
+    /// d'attente avant un changement d'identité ou de hiérarchie. Le chemin est stocké à l'écriture :
+    /// sans cela, les entrées en attente repartiraient vers l'ancienne arborescence au redémarrage.
+    /// La partie finale AAAA/MM/JJ/fichier est conservée.
+    /// </summary>
+    public static string RebaseRemotePath(string remotePath, string basePath)
+    {
+        var parts = remotePath.Split('/');
+        if (parts.Length < 4) return remotePath;
+
+        var tail = parts[^4..];
+        if (tail[0].Length != 4 || !tail[0].All(char.IsDigit)) return remotePath;   // pas AAAA/MM/JJ/fichier
+
+        return basePath + "/" + string.Join("/", tail);
+    }
+
+    private string RebaseRemotePath(string remotePath) =>
+        RebaseRemotePath(remotePath, _config.Atm.GetBasePath());
+
     // ──────────────────────────────────────────────
     // Initialisation
     // ──────────────────────────────────────────────
@@ -174,7 +194,7 @@ public sealed class LocalBufferService : IBufferService, IAsyncDisposable
                     Format = (LogFormat)reader.GetInt32(4),
                     CapturedUtc = DateTime.Parse(reader.GetString(5)),
                     LogTimestamp = reader.IsDBNull(6) ? null : DateTime.Parse(reader.GetString(6)),
-                    RemotePath = reader.IsDBNull(7) ? null : reader.GetString(7),
+                    RemotePath = reader.IsDBNull(7) ? null : RebaseRemotePath(reader.GetString(7)),
                     Checksum = reader.IsDBNull(8) ? null : reader.GetString(8),
                     RetryCount = reader.GetInt32(9),
                     Status = (TransmissionStatus)reader.GetInt32(10)
@@ -236,7 +256,7 @@ public sealed class LocalBufferService : IBufferService, IAsyncDisposable
                     Id = Guid.Parse(reader.GetString(0)),
                     AtmId = reader.GetString(1),
                     LocalPath = reader.GetString(2),
-                    RemotePath = reader.GetString(3),
+                    RemotePath = RebaseRemotePath(reader.GetString(3)),
                     FileSizeBytes = reader.GetInt64(4),
                     LocalChecksum = reader.IsDBNull(5) ? null : reader.GetString(5),
                     ScheduledUtc = DateTime.Parse(reader.GetString(6)),
