@@ -141,9 +141,10 @@ try
         preResolvedIdentity = await preResolver.ResolveAsync(preResolveCts.Token);
 
         Log.Information(
-            "ATM identity pre-resolved — Bank={Bank} ({BSrc}) | {Country}/{City} ({LSrc}) | AtmId={Id} ({ISrc})",
+            "ATM identity pre-resolved — Bank={Bank} ({BSrc}) | {Country}/{City} ({LSrc}) | Agency={Agency} | AtmId={Id} ({ISrc})",
             preResolvedIdentity.BankName, preResolvedIdentity.BankSource,
             preResolvedIdentity.Country, preResolvedIdentity.City, preResolvedIdentity.LocationSource,
+            preResolvedIdentity.Agency ?? AtmIdentity.UnassignedAgency,
             preResolvedIdentity.AtmId, preResolvedIdentity.AtmIdSource);
     }
     catch (OperationCanceledException)

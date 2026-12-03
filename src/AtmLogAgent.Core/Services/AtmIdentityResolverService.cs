@@ -51,6 +51,7 @@ public sealed class AtmIdentityResolverService : IAtmIdentityResolver
         string? BankName,
         string? Country,
         string? City,
+        string? Agency,
         string? BankCode,
         string? Region);
 
@@ -98,6 +99,7 @@ public sealed class AtmIdentityResolverService : IAtmIdentityResolver
             BankName       = bankName,
             Country        = country,
             City           = city,
+            Agency         = provisioning?.Agency,
             Manufacturer   = manufacturer,
             Model          = model,
             AtmIdSource    = atmIdSource,
@@ -107,8 +109,14 @@ public sealed class AtmIdentityResolverService : IAtmIdentityResolver
 
         _logger.LogInformation(
             "ATM identity resolved — AtmId={AtmId} ({AtmIdSrc}) | " +
-            "Bank={Bank} ({BankSrc}) | {Country}/{City} ({LocSrc})",
-            atmId, atmIdSource, bankName, bankSource, country, city, locationSource);
+            "Bank={Bank} ({BankSrc}) | {Country}/{City} ({LocSrc}) | Agency={Agency}",
+            atmId, atmIdSource, bankName, bankSource, country, city, locationSource,
+            provisioning?.Agency ?? AtmIdentity.UnassignedAgency);
+
+        if (string.IsNullOrWhiteSpace(provisioning?.Agency) && IsAgencyUnset())
+            _logger.LogWarning(
+                "No agency configured — files will be stored under '{Segment}'. " +
+                "Add Agency=<name> to provisioning.conf.", AtmIdentity.UnassignedAgency);
 
         if (!_cachedResolution.IsFullyResolved)
         {
@@ -123,6 +131,10 @@ public sealed class AtmIdentityResolverService : IAtmIdentityResolver
     // ──────────────────────────────────────────────────────────────
     // AtmId : numéro de série hardware → MAC → hostname
     // ──────────────────────────────────────────────────────────────
+
+    private bool IsAgencyUnset() =>
+        string.IsNullOrWhiteSpace(_config.Atm.Agency)
+        || _config.Atm.Agency.Equals("AUTO", StringComparison.OrdinalIgnoreCase);
 
     private (string atmId, string source) ResolveAtmId()
     {
@@ -475,10 +487,14 @@ public sealed class AtmIdentityResolverService : IAtmIdentityResolver
                 var city = data.GetValueOrDefault("City")
                     ?? data.GetValueOrDefault("Ville");
 
+                var agency = data.GetValueOrDefault("Agency")
+                    ?? data.GetValueOrDefault("Agence");
+
                 return new ProvisioningData(
                     BankName: bankName?.ToUpperInvariant(),
                     Country:  country?.ToUpperInvariant(),
                     City:     city?.ToUpperInvariant(),
+                    Agency:   agency?.ToUpperInvariant(),
                     BankCode: data.GetValueOrDefault("BankCode") ?? data.GetValueOrDefault("Bank_Code"),
                     Region:   data.GetValueOrDefault("Region"));
             }

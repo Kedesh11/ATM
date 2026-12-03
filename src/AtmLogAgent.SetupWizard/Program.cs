@@ -25,6 +25,7 @@ internal sealed class SetupWizardForm : Form
     private readonly TextBox _bankName = new();
     private readonly TextBox _country = new();
     private readonly TextBox _city = new();
+    private readonly TextBox _agency = new();
     private readonly TextBox _atmId = new();
     private readonly TextBox _manufacturer = new();
     private readonly TextBox _model = new();
@@ -134,6 +135,7 @@ internal sealed class SetupWizardForm : Form
         AddTextRow(table, "Banque", _bankName);
         AddTextRow(table, "Pays", _country);
         AddTextRow(table, "Ville", _city);
+        AddTextRow(table, "Agence", _agency);
         _atmId.ReadOnly = true;
         _atmId.BackColor = SystemColors.Control;
         AddTextRow(table, "Identifiant ATM automatique", _atmId);
@@ -263,6 +265,7 @@ internal sealed class SetupWizardForm : Form
         _bankName.Text = "AUTO";
         _country.Text = "AUTO";
         _city.Text = "AUTO";
+        _agency.Text = "AUTO";
         _atmId.Text = "AUTO - resolu par l'agent au demarrage";
         _manufacturer.Text = "NCR";
         _model.Text = "SelfServ";
@@ -435,6 +438,7 @@ internal sealed class SetupWizardForm : Form
                     BankName = Clean(_bankName.Text, "AUTO"),
                     Country = Clean(_country.Text, "AUTO"),
                     City = Clean(_city.Text, "AUTO"),
+                    Agency = Clean(_agency.Text, "AUTO"),
                     AtmId = "AUTO",
                     Manufacturer = Clean(_manufacturer.Text, "AUTO"),
                     Model = Clean(_model.Text, "")
@@ -541,6 +545,7 @@ internal sealed class SetupWizardForm : Form
         var bank = Clean(_bankName.Text, "AUTO");
         var country = Clean(_country.Text, "AUTO");
         var city = Clean(_city.Text, "AUTO");
+        var agency = Clean(_agency.Text, "AUTO");
 
         return string.Join(Environment.NewLine, new[]
         {
@@ -548,6 +553,7 @@ internal sealed class SetupWizardForm : Form
             $"BankName={bank}",
             $"Country={country}",
             $"City={city}",
+            $"Agency={agency}",
             $"BankCode={bank}",
             "Region=AUTO",
             ""

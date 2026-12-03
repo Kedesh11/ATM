@@ -16,6 +16,7 @@ SERVICE_USER="atm-agent"
 BANK_NAME="${ATM_BANK:-AUTO}"
 COUNTRY="${ATM_COUNTRY:-AUTO}"
 CITY="${ATM_CITY:-AUTO}"
+AGENCY="${ATM_AGENCY:-AUTO}"
 ATM_ID="${ATM_ID:-AUTO}"
 SFTP_HOST="${ATM_SFTP_HOST:-sftp.banque.example.com}"
 SFTP_PORT="${ATM_SFTP_PORT:-22}"
@@ -102,6 +103,7 @@ cat > "$INSTALL_DIR/appsettings.json" <<EOF
       "BankName": "$BANK_NAME",
       "Country": "$COUNTRY",
       "City": "$CITY",
+      "Agency": "$AGENCY",
       "AtmId": "$ATM_ID",
       "Manufacturer": "AUTO"
     },
@@ -256,7 +258,7 @@ echo -e "${CYAN}═════════════════════�
 echo -e "${GREEN}  Installation terminée !${NC}"
 echo -e "${CYAN}═══════════════════════════════════════════════${NC}"
 echo ""
-echo "  ATM          : $BANK_NAME / $COUNTRY / $CITY / $ATM_ID"
+echo "  ATM          : $BANK_NAME / $COUNTRY / $CITY / $AGENCY / $ATM_ID"
 echo "  Service      : $SERVICE_NAME ($STATUS)"
 echo "  Installation : $INSTALL_DIR"
 echo "  Données      : $DATA_DIR"

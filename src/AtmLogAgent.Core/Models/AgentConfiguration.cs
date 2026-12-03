@@ -17,12 +17,15 @@ public sealed class AgentConfiguration
 
 /// <summary>
 /// Identité unique de l'ATM — utilisée pour construire l'arborescence de stockage.
-/// Exemple : BGFI/GABON/LIBREVILLE/ATM_10/...
+/// Exemple : BGFI/GABON/LIBREVILLE/AGENCE-CENTRE/ATM_10/...
+/// Hiérarchie : Banque / Pays / Ville / Agence / ATM — un ATM est rattaché à une agence.
 ///
 /// ── REMPLISSAGE AUTOMATIQUE (aucune saisie humaine requise) ────────────────
 ///   BankName → fichier de provisionnement bancaire (provisioning.conf)
 ///   Country  → géolocalisation IP automatique (ip-api.com)
 ///   City     → géolocalisation IP automatique
+///   Agency   → fichier de provisionnement (Agency=) — non détectable ;
+///              à défaut, le segment vaut "SANS-AGENCE" (profondeur du chemin constante)
 ///   AtmId    → numéro de série hardware / adresse MAC / hostname
 ///
 /// Utiliser la valeur spéciale "AUTO" (ou laisser vide) pour la détection
@@ -39,6 +42,15 @@ public sealed class AtmIdentity
     /// <summary>Ville de l'ATM. "AUTO" = détectée par géolocalisation IP.</summary>
     public string City      { get; init; } = "AUTO";
 
+    /// <summary>
+    /// Agence bancaire de rattachement de l'ATM. "AUTO" (ou vide) = lue dans
+    /// provisioning.conf (Agency=), sinon <see cref="UnassignedAgency"/>.
+    /// </summary>
+    public string Agency    { get; init; } = "AUTO";
+
+    /// <summary>Segment utilisé quand aucune agence n'est renseignée (garde un chemin de profondeur fixe).</summary>
+    public const string UnassignedAgency = "SANS-AGENCE";
+
     /// <summary>Identifiant unique ATM. "AUTO" = numéro de série hardware ou MAC.</summary>
     public string AtmId     { get; init; } = "AUTO";
 
@@ -50,13 +62,14 @@ public sealed class AtmIdentity
 
     /// <summary>
     /// Construit le préfixe de chemin normalisé pour cet ATM.
-    /// Ex : BGFI/GABON/LIBREVILLE/ATM-001A2B3C4D5E
+    /// Ex : BGFI/GABON/LIBREVILLE/AGENCE-CENTRE/ATM-001A2B3C4D5E
     /// </summary>
     public string GetBasePath() =>
         Path.Combine(
             Sanitize(BankName),
             Sanitize(Country),
             Sanitize(City),
+            Sanitize(IsAuto(Agency) ? UnassignedAgency : Agency),
             Sanitize(AtmId)
         ).Replace(Path.DirectorySeparatorChar, '/');
 
@@ -69,6 +82,7 @@ public sealed class AtmIdentity
         BankName     = IsAuto(BankName)  ? r.BankName  : BankName,
         Country      = IsAuto(Country)   ? r.Country   : Country,
         City         = IsAuto(City)      ? r.City      : City,
+        Agency       = IsAuto(Agency)    ? (r.Agency ?? "AUTO") : Agency,
         AtmId        = IsAuto(AtmId)     ? r.AtmId     : AtmId,
         Manufacturer = Manufacturer ?? r.Manufacturer,
         Model        = Model        ?? r.Model

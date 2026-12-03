@@ -13,8 +13,12 @@
 # ============================================================
 
 # Nom de la banque (OBLIGATOIRE)
-# Utilisé pour construire l'arborescence SFTP : BGFI/GABON/LIBREVILLE/ATM-xxx
+# Arborescence SFTP : BANQUE/PAYS/VILLE/AGENCE/ATM/AAAA/MM/JJ — ex. BGFI/GABON/LIBREVILLE/AGENCE-CENTRE/ATM-xxx
 BankName=BGFI
+
+# Agence de rattachement de l'ATM (RECOMMANDÉ — non détectable automatiquement).
+# Sans cette valeur, les fichiers sont rangés sous le dossier « SANS-AGENCE ».
+Agency=AGENCE-CENTRE
 
 # Code interne de la banque (optionnel, informatif)
 BankCode=BGFI-GBN

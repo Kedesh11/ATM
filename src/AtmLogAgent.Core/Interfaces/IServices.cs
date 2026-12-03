@@ -210,6 +210,8 @@ public sealed class AtmIdentityResolution
     public required string BankName  { get; init; }
     public required string Country   { get; init; }
     public required string City      { get; init; }
+    /// <summary>Agence de rattachement (provisioning.conf) ; null si non renseignée.</summary>
+    public string? Agency            { get; init; }
     public string? Manufacturer      { get; init; }
     public string? Model             { get; init; }
 

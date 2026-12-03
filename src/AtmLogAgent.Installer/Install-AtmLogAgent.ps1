@@ -14,6 +14,8 @@
     Nom de la banque (ex: BGFI)
 .PARAMETER Country
     Pays (ex: GABON)
+.PARAMETER Agency
+    Agence de rattachement de l'ATM (dossier entre la ville et l'ATM). AUTO = SANS-AGENCE.
 .PARAMETER City
     Ville (ex: LIBREVILLE)
 .PARAMETER AtmId
@@ -34,6 +36,7 @@ param(
     [string]$BankName      = "AUTO",
     [string]$Country       = "AUTO",
     [string]$City          = "AUTO",
+    [string]$Agency        = "AUTO",
     [string]$AtmId         = "AUTO",
     [Parameter(Mandatory)][string]$SftpHost,
     [int]$SftpPort         = 22,
@@ -91,6 +94,7 @@ $configContent = @"
       "BankName": "$BankName",
       "Country": "$Country",
       "City": "$City",
+      "Agency": "$Agency",
       "AtmId": "$AtmId",
       "Manufacturer": "AUTO"
     },
@@ -211,7 +215,7 @@ Write-Host "══════════════════════�
 Write-Host "  Installation terminée !" -ForegroundColor Green
 Write-Host "═══════════════════════════════════════════════" -ForegroundColor Cyan
 Write-Host ""
-Write-Host "  ATM          : $BankName / $Country / $City / $AtmId" -ForegroundColor White
+Write-Host "  ATM          : $BankName / $Country / $City / $Agency / $AtmId" -ForegroundColor White
 Write-Host "  Service      : $ServiceName ($($svc.Status))" -ForegroundColor White
 Write-Host "  Installation : $InstallPath" -ForegroundColor White
 Write-Host "  Données      : $DataPath" -ForegroundColor White
