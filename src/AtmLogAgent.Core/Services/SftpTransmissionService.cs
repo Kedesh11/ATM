@@ -25,6 +25,24 @@ public sealed class SftpTransmissionService : ITransmissionService, IDisposable
     private readonly ILogger<SftpTransmissionService> _logger;
     private readonly AsyncRetryPolicy _retryPolicy;
     private readonly ConcurrentBag<SftpClient> _clientPool = new();
+
+    // Un seul écrivain à la fois par fichier distant : l'append SFTP (ouvrir, aller à la fin,
+    // écrire) n'est pas atomique, deux écritures simultanées visent le même décalage et
+    // s'écrasent mutuellement (lignes coupées ou perdues). Vaut aussi pour la synchronisation
+    // complète, qui remplace le fichier pendant que des lignes y sont ajoutées.
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _remoteLocks = new();
+
+    private async Task<IDisposable> LockRemoteAsync(string remotePath, CancellationToken ct)
+    {
+        var gate = _remoteLocks.GetOrAdd(remotePath, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct);
+        return new Releaser(gate);
+    }
+
+    private sealed class Releaser(SemaphoreSlim gate) : IDisposable
+    {
+        public void Dispose() => gate.Release();
+    }
     private bool _disposed;
 
     public SftpTransmissionService(
@@ -74,6 +92,7 @@ public sealed class SftpTransmissionService : ITransmissionService, IDisposable
 
                 var contentBytes = Encoding.UTF8.GetBytes(entry.Content + Environment.NewLine);
 
+                using var remoteLock = await LockRemoteAsync(remotePath, ct);
                 await Task.Run(() =>
                 {
                     // FIX P1.1 — Append binaire strict (contourne les bugs de FileMode.Append de certains serveurs SFTP)
@@ -115,6 +134,10 @@ public sealed class SftpTransmissionService : ITransmissionService, IDisposable
                 var payloadChecksum = record.LocalChecksum
                     ?? await _encryption.ComputeFileChecksumAsync(record.LocalPath, ct);
                 var compressed = false;
+
+                // Pas d'append concurrent pendant le remplacement du fichier (voir _remoteLocks)
+                using var remoteLock = await LockRemoteAsync(
+                    _config.Transmission.CompressBeforeTransmit ? remotePath + ".gz" : remotePath, ct);
 
                 EnsureRemoteDirectory(client, Path.GetDirectoryName(remotePath)!.Replace('\\', '/'));
 

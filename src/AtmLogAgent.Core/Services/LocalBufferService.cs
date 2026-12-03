@@ -160,7 +160,7 @@ public sealed class LocalBufferService : IBufferService, IAsyncDisposable
                 FROM log_entries
                 WHERE status IN (@pending, @failed)
                   AND retry_count < @maxRetry
-                ORDER BY captured_utc ASC
+                ORDER BY captured_utc ASC, rowid ASC
                 LIMIT @limit
                 """;
             cmd.Parameters.AddWithValue("@pending", (int)TransmissionStatus.Pending);

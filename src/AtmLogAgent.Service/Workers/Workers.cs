@@ -90,29 +90,41 @@ public sealed class TransmissionWorker : BackgroundService
 
         // Transmission parallèle limitée (max 3 connexions simultanées)
         var semaphore = new SemaphoreSlim(_config.Transmission.MaxConcurrentTransfers);
-        var tasks = entries.Select(async entry =>
+        // Parallélisme entre fichiers distants, jamais au sein d'un même fichier : les lignes
+        // d'un fichier partent dans l'ordre de capture, une par une (sinon elles s'écrasent
+        // ou arrivent dans le désordre). En cas d'échec, la suite du fichier attend le prochain cycle.
+        var groups = entries.GroupBy(e => e.RemotePath ?? string.Empty);
+        var tasks = groups.Select(async group =>
         {
             await semaphore.WaitAsync(ct);
             try
             {
-                var success = await _transmission.TransmitEntryAsync(entry, ct);
-                if (success)
+                foreach (var entry in group)
                 {
-                    await _buffer.MarkEntryCompletedAsync(entry.Id, ct);
-                    Interlocked.Increment(ref successCount);
+                    try
+                    {
+                        var success = await _transmission.TransmitEntryAsync(entry, ct);
+                        if (success)
+                        {
+                            await _buffer.MarkEntryCompletedAsync(entry.Id, ct);
+                            Interlocked.Increment(ref successCount);
+                        }
+                        else
+                        {
+                            await _buffer.MarkEntryFailedAsync(entry.Id, "Transmission returned false", ct);
+                            Interlocked.Increment(ref failCount);
+                            break;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "Failed to transmit entry {Id}", entry.Id);
+                        await _buffer.MarkEntryFailedAsync(entry.Id, ex.Message, ct);
+                        Interlocked.Increment(ref failCount);
+                        _isOnline = false; // Forcer re-test connectivité
+                        break;
+                    }
                 }
-                else
-                {
-                    await _buffer.MarkEntryFailedAsync(entry.Id, "Transmission returned false", ct);
-                    Interlocked.Increment(ref failCount);
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Failed to transmit entry {Id}", entry.Id);
-                await _buffer.MarkEntryFailedAsync(entry.Id, ex.Message, ct);
-                Interlocked.Increment(ref failCount);
-                _isOnline = false; // Forcer re-test connectivité
             }
             finally
             {
